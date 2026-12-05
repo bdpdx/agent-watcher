@@ -341,7 +341,7 @@ def composer_draft(text: str, kind: str) -> str | None:
     other overlay has replaced it). Wrapped and multi-line drafts come back joined by newlines.
 
     Claude: "❯ <text>" between two rules, continuation lines indented. Codex: the last "› <text>" with its status
-    line just below; its placeholder text counts as empty.
+    line just below (from 0.174, a rule between them); its placeholder text counts as empty.
     """
     lines = screen_lines(text)
     if kind == "claude":
@@ -362,7 +362,8 @@ def composer_draft(text: str, kind: str) -> str | None:
                 return None
             if status and _STATUS_EFFORT.match(below[status - 1]):  # a cut status line just above the footer
                 status -= 1
-            body = [lines[i][1:].strip()] + [ln.strip() for ln in below[:status]]  # every line counts
+            # every line counts but the rule Codex 0.174+ draws under the prompt box
+            body = [lines[i][1:].strip()] + [ln.strip() for ln in below[:status] if not _RULE.match(ln)]
             draft = "\n".join(b for b in body if b).strip()
             return "" if draft in CODEX_PLACEHOLDERS else draft
     return None

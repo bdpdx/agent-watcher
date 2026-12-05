@@ -122,3 +122,8 @@ def test_composer_draft_reads_real_screens():
               "  GPT-6.1-Sol medium · ~/code/rezilient-codex-f1 · …\n  ← for agents · ? for shortcuts")
     assert composer_draft(narrow, "codex") == ""
     assert composer_draft(narrow.replace("Ask Codex to do anything", "fix it"), "codex") == "fix it"
+    ruled = ("› Ask Codex to do anything\n" + "─" * 115 + "\n"
+             "  GPT-6.2-Sol medium · ~/code/rezilient-codex-r · Context 39% used · weekly 58% left · Main [default]\n"
+             "  ← for agents · ? for shortcuts                    ⚠ 1 warning · f2 to view")
+    assert composer_draft(ruled, "codex") == ""
+    assert composer_draft(ruled.replace("Ask Codex to do anything", "fix it"), "codex") == "fix it"
