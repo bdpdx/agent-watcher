@@ -28,6 +28,7 @@ from typing import Awaitable, Callable
 from .actuator import MODEL_MENU, Actuator, Notifier, Terminal
 from .assess import Assessor
 from .channel import Poster
+from .codex_daemon import CodexDaemon, behind as daemon_behind
 from .commands import HELP, Command, parse
 from .config import CHANNEL_SUFFIX, ModelRotation, WatcherConfig
 from .detect import codex_screen_capacity, codex_status_model, composer_draft, screen_lines
@@ -187,6 +188,10 @@ class Supervisor:
         self.refresh: Callable[[], Awaitable[None]] | None = None  # discovery scan, run before typing a decision
         self.assessor = Assessor(cfg.assess)  # tests replace it
         self.quarantined: Callable[[str], Awaitable[str | None]] = quarantined_binary  # tests replace it
+        self.codex_daemon = CodexDaemon()  # tests replace it
+        self.daemon_next_check: dict[str, float] = {}  # Codex agent -> when its home's daemon is next checked
+        self.daemon_posted: dict[str, str] = {}  # Codex agent -> the daemon problem last reported (each once)
+        self.daemon_tasks: dict[str, asyncio.Task] = {}
         self.agents: dict[str, AgentState] = {}
         self.pending: dict[str, Pending] = {}
         self.seq = 0
@@ -1233,6 +1238,72 @@ class Supervisor:
         os.replace(tmp, path)
         self.act.audit(st.name, behavior, "live", "LAUNCH_CONFIG", ", ".join(changed), str(path))
 
+    # ---- the Codex background daemon (see codex_daemon) ---------------------------------------------
+
+    def _daemon_check_due(self, st: AgentState) -> bool:
+        task = self.daemon_tasks.get(st.name)
+        return (self.cfg.agents[st.name].kind == "codex" and self.cfg.mode("daemon_update") != "off"
+                and st.status is Status.MANAGED and st.phase is Phase.WORKING and not st.busy()
+                and not (task and not task.done()) and self.now() >= self.daemon_next_check.get(st.name, 0))
+
+    async def _check_daemon(self, st: AgentState) -> None:
+        """Between restarts: report once when the home's daemon falls behind the CLI. Updating it would restart
+        the daemon under a running turn, so that waits for the agent's next restart."""
+        self.daemon_next_check[st.name] = self.now() + self.cfg.timing.daemon_check_s
+        info = await self.codex_daemon.version(self.cfg.agents[st.name].config_dir)
+        if info is None:
+            return
+        why = daemon_behind(info)
+        if not why:
+            self.daemon_posted.pop(st.name, None)
+            return
+        posted = self.daemon_posted.get(st.name, "")
+        if posted == why or posted.startswith("failed:"):
+            return  # reported already, or an update at a restart failed and was reported
+        self.daemon_posted[st.name] = why
+        mode = self.cfg.mode("daemon_update")
+        self.act.audit(st.name, "daemon_update", mode, "DAEMON_BEHIND", why, "periodic check")
+        if mode == "live":
+            self._tell(st, f"its background Codex daemon is behind the CLI ({why}). The watcher updates it at the "
+                           f"agent's next restart.")
+
+    async def _codex_daemon_sync(self, st: AgentState, project: str) -> None:
+        """With the agent quit for a relaunch, nothing is using its home's daemon: bring it to the CLI's version
+        (`codex app-server daemon update --from-cli -y`) so the new session doesn't start on an old one. A failure
+        is reported once, and the relaunch goes ahead either way."""
+        behavior, mode = "daemon_update", self.cfg.mode("daemon_update")
+        if mode == "off":
+            return
+        home = self.cfg.agents[st.name].config_dir
+        info = await self.codex_daemon.version(home)
+        if info is None:
+            self.act.audit(st.name, behavior, mode, "DAEMON_CHECK_FAILED", "`codex app-server daemon version` "
+                           "failed or was unreadable", str(home))
+            return
+        why = daemon_behind(info)
+        if not why:
+            return
+        if mode != "live":
+            self.act.audit(st.name, behavior, mode, "DAEMON_UPDATE", why, str(home))
+            return
+        ok, detail = await self.codex_daemon.update(home, self.cfg.timing.daemon_update_timeout_s)
+        after = await self.codex_daemon.version(home) if ok else None
+        still = (daemon_behind(after) if after else "its versions couldn't be read afterwards") if ok else None
+        if ok and not still:
+            now_at = after.get("appServerVersion") or after.get("managedCodexVersion") or after.get("cliVersion")
+            self.act.audit(st.name, behavior, mode, "DAEMON_UPDATE", f"{why} -> {now_at}", str(home))
+            self.daemon_posted.pop(st.name, None)
+            await self.say(project, f"{st.name}: updated its background Codex daemon to {now_at} ({why}).")
+            return
+        problem = detail if not ok else f"still behind after the update: {still}"
+        self.act.audit(st.name, behavior, mode, "DAEMON_UPDATE_FAILED", problem, str(home))
+        if self.daemon_posted.get(st.name) == f"failed:{why}":
+            return  # reported already; it is tried again at each restart, quietly
+        self.daemon_posted[st.name] = f"failed:{why}"
+        await self.say(project, f"{st.name}: couldn't update its background Codex daemon ({why}): {problem}. "
+                                f"Relaunching anyway; owner notified.")
+        await self.notifier.notify(f"agent-watcher: {st.name}", f"Codex daemon update failed: {problem}"[:200])
+
     async def _cyber_switch_back(self, st: AgentState) -> None:
         """A good turn on [codex_cyber]: back to the model it had before the block, at the session's effort."""
         back = self.cyber_return.pop(st.name, None)
@@ -1349,6 +1420,7 @@ class Supervisor:
                 return False
         st.phase = Phase.LAUNCHING
         if a.kind == "codex":
+            await self._codex_daemon_sync(st, project)
             self._codex_launch_defaults(st, behavior)
         await self.act.shell_pre_launch(agent, behavior)
         t1 = self.now()
@@ -1469,6 +1541,8 @@ class Supervisor:
                 self._usage_intro(st, force=self.now() - st.usage_since > self.cfg.usage_intro_wait_s)
             if self._usage_due(st):
                 st.usage_task = self._spawn(self._read_usage(st), f"usage:{st.name}")
+            if self._daemon_check_due(st):
+                self.daemon_tasks[st.name] = self._spawn(self._check_daemon(st), f"daemon:{st.name}")
         for name, st in list(self.agents.items()):
             if st.status is Status.DETACHED and not st.busy() and \
                     self.now() - st.detached_since > self.cfg.timing.detached_grace_s:

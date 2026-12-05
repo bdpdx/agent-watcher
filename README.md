@@ -61,6 +61,17 @@ switching the watcher tells it that its context needs a reset: tell the GM it wa
 prepare for restart, and tell the GM when it's ready. The GM then sends `restart <agent>`. Outside a project the
 owner is notified.
 
+Each Codex home runs its own background daemon (the app server the TUI connects to), from its own copy of a Codex
+package. It outlives the TUI, and `codex update` replaces only the CLI, so with the daemon's own updater off
+(`app-server-daemon/settings.json`) it stays a version behind and Codex warns "A background Codex service is
+running vX, older than your Codex CLI vY". With `daemon_update` live, every Codex restart checks the home with
+`codex app-server daemon version` after the agent has quit, and if the daemon (running or installed) is older than
+the CLI runs `codex app-server daemon update --from-cli -y` (copy this CLI's package, select it, restart the
+daemon), checks again, posts the result, and relaunches. Nothing is using the daemon then, so no turn is
+interrupted. A failed update is posted and the owner notified once; the relaunch goes ahead and the update is
+retried at each restart. Between restarts each Codex home is checked every `daemon_check_s` (30 min), and a daemon
+behind the CLI is posted once; it is not updated then, because that would restart it under a running turn.
+
 ## Usage limits
 
 The watcher tracks each agent's plan limits without asking the agent:
@@ -90,6 +101,7 @@ window resets.
 | `restart` | `restart <agent>` or `move <agent> <project>` from the GM/owner | `/stop` (Codex, background terminals) and `/quit` (Claude: "Exit and stop tasks") → pre-launch commands → relaunch through the start script with "join project <project>"; done when the new session registers there. Skipped (and reported) while the agent's binary is quarantined after an update, since macOS would hold the relaunch on a desktop dialog: clear the flag after updates, once the signature checks out (e.g. in the job that runs `brew upgrade`) |
 | `cohort_restart` | every 12h (GM-host watcher only), `restart cohort`, `cohort ready` | GM-host types the cohort sync request into the GM's terminal; on `cohort ready` every watcher restarts its agents; the GM restarts last |
 | `gm_assess` | The GM's own `PermissionDenied` / `PermissionRequest` (not refused or owner-only by policy) | The second opinion rules: "Looks project-related" approves it (authorization typed, or Allow pressed) and posts the decision; anything else, or no answer, posts it as owner-only for the owner to `approve` or `deny`. It closes when the same action is asked again, or after `gm_request_expiry_s` (15 min) without a decision |
+| `daemon_update` | Each Codex restart, after the quit; every `daemon_check_s` | Updates a Codex home's background daemon that is behind the CLI (`codex app-server daemon update --from-cli -y`) before the relaunch; between restarts only posts that it is behind |
 | `cant_continue` | Claude session-level refusal, or repeated safety refusals with no good turn | Careful-sync request (repeated case), then exit + relaunch with a recovery prompt |
 | `channel` | everything above | Posts reports and restart progress (compactions are only tracked, in `compactions.jsonl`) |
 

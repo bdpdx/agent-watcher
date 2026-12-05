@@ -24,6 +24,7 @@ usage_check = "dry"
 assess = "off"                 # a one-line second opinion from a small model in each request's thread
 gm_assess = "off"              # the second opinion rules on the GM's own requests; otherwise they go to the owner
 cyber_switch = "dry"
+daemon_update = "dry"           # update a Codex home's background daemon to the CLI's version at each restart
 
 # Agents of these kinds are managed even when they haven't joined a watched project (no Slack needed). Each is
 # named after its home: ~/.codex-g -> codex-g. Its reports go to audit.log. Off by default (e.g. ["codex"]).

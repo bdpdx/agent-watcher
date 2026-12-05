@@ -16,7 +16,7 @@ Mode = Literal["off", "dry", "live"]
 
 # "channel" governs posting to Slack; the rest govern keystrokes.
 BEHAVIORS = ("channel", "capacity", "approvals_block", "approvals_dialog", "restart", "cohort_restart",
-             "cant_continue", "cyber_switch", "usage_check", "assess", "gm_assess")
+             "cant_continue", "cyber_switch", "usage_check", "assess", "gm_assess", "daemon_update")
 
 # Searches and reads that are never project work. Matched against the command and action summary.
 DEFAULT_REFUSE = [
@@ -97,6 +97,8 @@ class Timing:
     screen_poll_s: float = 2  # how often Codex screens are read for capacity errors
     menu_step_s: float = 0.4  # pause between keystrokes in Codex's /model menus
     menu_timeout_s: float = 5  # how long a /model menu has to appear before the switch backs out
+    daemon_check_s: float = 30 * 60  # how often each Codex home's background daemon is checked against the CLI
+    daemon_update_timeout_s: float = 300  # how long `codex app-server daemon update` has to finish
     menu_close_timeout_s: float = 60  # how long the effort menu has to close: it waits on the app server, which
     # can be slow exactly when a capacity or routing error has just happened
 
