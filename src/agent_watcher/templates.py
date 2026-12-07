@@ -49,9 +49,10 @@ TEXT: dict[T, str] = {
     ),
     T.CYBER_RESET: (  # a Codex agent without access to the [codex_cyber] model
         "Your last turn was blocked by a cybersecurity warning, and this session can't recover from it: its "
-        "context needs to be reset. Tell the GM now that you were blocked by a cybersecurity warning, cannot "
-        "recover, and are preparing to sync and restart. Then immediately sync, cleanup, and prepare for restart, "
-        "and tell the GM when you are ready to be restarted. The GM will then have agent-watcher restart you."
+        "context needs to be reset. Tell the GM now that you were blocked, with the task in one plain sentence "
+        "in product terms and the request or command that was stopped. Then immediately sync, cleanup, and "
+        "prepare for restart, and tell the GM when you are ready to be restarted. The GM will then have "
+        "agent-watcher restart you. Don't retry the blocked request in this session."
     ),
     T.USAGE_SCREEN: "/usage",  # Claude; read, then closed with Esc
 }
@@ -60,7 +61,8 @@ TEXT: dict[T, str] = {
 START_PROMPT = "join project {project}"
 RECOVERY_PROMPT = (
     "Your previous session was closed after a safety block. Read your HANDOFF.md and check your clone's "
-    "git state; the handoff may be stale. Be careful with wording around whatever was blocked. Tell the GM "
+    "git state; the handoff may be stale. Follow \"Describing Work Plainly\" in the workspace AGENTS.md: "
+    "describe the work in plain product terms, without internal jargon. Tell the GM "
     "you were restarted after a cyber block and may be out of sync, and follow its direction. Then "
     "join project {project}."
 )
