@@ -31,11 +31,11 @@ from .channel import Poster
 from .codex_daemon import CodexDaemon, behind as daemon_behind
 from .commands import HELP, Command, parse
 from .config import CHANNEL_SUFFIX, ModelRotation, WatcherConfig
-from .detect import codex_screen_capacity, codex_status_model, composer_draft, screen_lines
+from .detect import CODEX_RECONNECT_FAILED, CODEX_RECONNECTING, codex_screen_capacity, codex_status_model, composer_draft, screen_lines
 from .discovery import AgentRecord
 from .events import E, Event, Tier
 from .policy import Policy, Verdict
-from .templates import T, clean, describe_action
+from .templates import T, clean, describe_action, render
 from .usage import LABELS, AgentUsage, Window, fmt_reset, fmt_window, scrape_interval, summary, update
 
 
@@ -45,6 +45,7 @@ def _model_slug(name: str) -> str:
 
 log = logging.getLogger(__name__)
 
+CTRL_R = "\x12"  # Codex: reconnect, after it gave up reconnecting to its background server
 LOCAL_PROJECT = "local"  # agents of the [local] manage kinds that haven't joined a watched project
 
 
@@ -101,6 +102,7 @@ class AgentState:
     usage_since: float = 0  # when its usage join line became due (attach or new session)
     usage_posted: float = 0  # when its usage was last posted in full (join line, online line, or for the GM)
     usage_task: asyncio.Task | None = None  # a /usage read in progress
+    said: deque = field(default_factory=lambda: deque(maxlen=50))  # (when, text) of its latest messages (Codex)
 
     def busy(self) -> bool:
         return self.flow is not None and not self.flow.done()
@@ -192,6 +194,10 @@ class Supervisor:
         self.daemon_next_check: dict[str, float] = {}  # Codex agent -> when its home's daemon is next checked
         self.daemon_posted: dict[str, str] = {}  # Codex agent -> the daemon problem last reported (each once)
         self.daemon_tasks: dict[str, asyncio.Task] = {}
+        self.mcp_next_check: dict[str, float] = {}  # Codex agent -> when its home's log is next read for MCP failures
+        self.mcp_restarted: dict[str, float] = {}  # Codex agent -> when its daemon was last restarted for one
+        self.mcp_posted: dict[str, float] = {}  # Codex agent -> the daemon start whose failures were handled
+        self.mcp_tasks: dict[str, asyncio.Task] = {}
         self.agents: dict[str, AgentState] = {}
         self.pending: dict[str, Pending] = {}
         self.seq = 0
@@ -527,6 +533,8 @@ class Supervisor:
             st = self.agents[ev.agent]
             if ev.kind is E.OWNER_KEYSTROKE:
                 self.act.last_owner_key[st.name] = ev.ts
+            elif ev.kind is E.AGENT_TEXT:
+                st.said.append((ev.ts, ev.data.get("text") or ""))
             elif ev.kind in (E.IDLE, E.WORKING, E.SESSION_START, E.SESSION_END):
                 await self._on_activity(st, ev)
             elif ev.kind is E.COMPACTION:
@@ -1304,6 +1312,146 @@ class Supervisor:
                                 f"Relaunching anyway; owner notified.")
         await self.notifier.notify(f"agent-watcher: {st.name}", f"Codex daemon update failed: {problem}"[:200])
 
+    # ---- MCP servers that failed to start: pause, restart the daemon, resume ---------------------------
+
+    def _mcp_check_due(self, st: AgentState) -> bool:
+        task = self.mcp_tasks.get(st.name)
+        return (self.cfg.agents[st.name].kind == "codex" and self.cfg.mode("mcp_restart") != "off"
+                and st.status is Status.MANAGED and st.phase is Phase.WORKING and not st.busy()
+                and self.active(st.name) and not self._cohort_running(st.project)
+                and not (task and not task.done()) and self.now() >= self.mcp_next_check.get(st.name, 0))
+
+    async def _check_mcp(self, st: AgentState) -> None:
+        """An MCP server of the running daemon failed to start (Codex warns "MCP startup incomplete"): restart the
+        daemon, with the agent paused. A failure soon after such a restart is reported once and left to the owner."""
+        self.mcp_next_check[st.name] = self.now() + self.cfg.timing.mcp_check_s
+        home = self.cfg.agents[st.name].config_dir
+        started = await self.codex_daemon.started(home)
+        if started is None or self.mcp_posted.get(st.name) == started:
+            return  # no daemon to read about, or this daemon's failures were handled already
+        failures = await self.codex_daemon.mcp_failures(home, max(started, self.mcp_restarted.get(st.name, 0)))
+        if not failures or st.name not in self.agents or st.busy() or not self.active(st.name):
+            return
+        self.mcp_posted[st.name] = started
+        servers = ", ".join(dict.fromkeys(f[1] for f in failures))
+        error = clean(failures[-1][2], 200)
+        behavior, mode = "mcp_restart", self.cfg.mode("mcp_restart")
+        last = self.mcp_restarted.get(st.name, 0)
+        if last and self.now() - last < self.cfg.timing.mcp_restart_cooldown_s:
+            self.act.audit(st.name, behavior, mode, "MCP_STILL_FAILING", f"{servers}: {error}",
+                           f"daemon restarted {_hhmm(last)}")
+            if mode == "live":
+                self._tell(st, f"MCP server {servers} failed to start again ({error}) after its background Codex "
+                               f"server was restarted at {_hhmm(last)}. Not restarting it again; it needs the owner.")
+                if st.project != LOCAL_PROJECT:  # _tell notified the owner already for a local agent
+                    await self.notifier.notify(f"agent-watcher: {st.name}", f"MCP server {servers} still failing")
+            return
+        if mode != "live":
+            self.act.audit(st.name, behavior, mode, "MCP_RESTART", f"{servers}: {error}", "MCP server failed to start")
+            return
+        st.flow = self._spawn(self._mcp_restart(st, servers, error), f"mcp-restart:{st.name}")
+
+    def _said_since(self, st: AgentState, phrase: str, since: float) -> float | None:
+        """When the agent last wrote `phrase`, at or after `since`; None if it hasn't."""
+        return next((ts for ts, text in reversed(st.said) if ts >= since and phrase in text), None)
+
+    async def _reconnected(self, name: str, timeout: float, steady: int = 3) -> bool:
+        """After a daemon restart: the TUI shows its idle prompt box, not "Reconnecting to server…", on `steady`
+        reads in a row `mcp_reconnect_step_s` apart. Right after the restart the old screen still looks idle, and a
+        line submitted while it reconnects stays in the prompt box (codex-f, 2026-12-07). When it gives up ("Automatic
+        reconnect timed out", codex-f1 the same day), Ctrl-R makes it try again."""
+        retried = 0.0
+
+        async def ready() -> bool:
+            nonlocal retried
+            text = "\n".join(screen_lines(await self.term.screen_text(name)))
+            if CODEX_RECONNECT_FAILED.search(text) and not CODEX_RECONNECTING.search(text) \
+                    and self.now() - retried > 10:  # it gave up reconnecting: ask it to try again
+                log.info("%s: Codex gave up reconnecting; pressing Ctrl-R", name)
+                retried = self.now()
+                await self.term.send_raw(name, CTRL_R)
+                return False
+            return await self.act.screen_idle(name) and not CODEX_RECONNECTING.search(text) \
+                and not CODEX_RECONNECT_FAILED.search(text)
+        deadline, run = self.now() + timeout, 0
+        while self.now() < deadline:
+            run = run + 1 if await ready() else 0
+            if run >= steady:
+                return True
+            await asyncio.sleep(self.cfg.timing.mcp_reconnect_step_s)
+        return False
+
+    async def _enter_until_sent(self, name: str, text: str, timeout: float) -> None:
+        """Press Enter again while `text` is still in the prompt box, as Enter is lost while the TUI reconnects."""
+        head = " ".join(text.split())[:40]
+        deadline = self.now() + timeout
+        while self.now() < deadline:
+            draft = composer_draft(await self.term.screen_text(name), "codex")
+            if not draft or not " ".join(draft.split()).startswith(head):
+                return
+            if not CODEX_RECONNECTING.search("\n".join(screen_lines(await self.term.screen_text(name)))):
+                log.info("%s: the resume line is still in the prompt box; pressing Enter again", name)
+                await self.term.send_raw(name, "\r")
+            await asyncio.sleep(2 * self.cfg.timing.mcp_reconnect_step_s)
+        log.warning("%s: the resume line is still in the prompt box", name)
+
+    async def _mcp_restart(self, st: AgentState, servers: str, error: str) -> None:
+        """Ask the agent to pause and end its turn saying NOW PAUSED; restart its daemon (`codex app-server daemon
+        restart`), which the TUI reconnects to in the same session; ask it to resume and say NOW RESUMED. If it
+        doesn't, the GM is told it is stuck and the owner is notified."""
+        name, behavior, t = st.name, "mcp_restart", self.cfg.timing
+        home = self.cfg.agents[name].config_dir
+        why = f"MCP server {servers} failed to start"
+        self.mcp_restarted[name] = self.now()
+        self._tell(st, f"MCP server {servers} failed to start ({error}). Asking it to pause, then restarting its "
+                       f"background Codex server.")
+        asked = self.now()
+        typed = await self.act.type_now(name, behavior, T.MCP_PAUSE, why=why)
+        if not typed and await self._wait_idle(name, t.mcp_pause_timeout_s):
+            typed = await self.act.type(name, behavior, T.MCP_PAUSE, why=why)
+        if not typed:
+            self._tell(st, "couldn't ask it to pause (its prompt box wasn't free), so its background server was not "
+                           "restarted. It needs the owner.")
+            await self.notifier.notify(f"agent-watcher: {name}", "MCP restart: couldn't ask it to pause")
+            return
+
+        def paused() -> bool:  # NOW PAUSED, and the turn it said it in has ended
+            said = self._said_since(st, "NOW PAUSED", asked)
+            return said is not None and st.idle and st.last_idle >= said
+
+        mins = round(t.mcp_pause_timeout_s / 60)
+        if not await self.wait_until(paused, t.mcp_pause_timeout_s):
+            self.act.audit(name, behavior, "live", "MCP_NOT_PAUSED", servers, f"no NOW PAUSED in {mins} min")
+            self._tell(st, f"it didn't say NOW PAUSED within {mins} minutes, so its background server was not "
+                           f"restarted. It needs the owner.")
+            await self.notifier.notify(f"agent-watcher: {name}", "MCP restart: it didn't pause")
+            return
+        ok, detail = await self.codex_daemon.restart(home, t.daemon_restart_timeout_s)
+        self.act.audit(name, behavior, "live", "DAEMON_RESTART" if ok else "DAEMON_RESTART_FAILED", detail, why)
+        if not ok:
+            self._tell(st, f"couldn't restart its background Codex server ({detail}); asking it to resume anyway.")
+            await self.notifier.notify(f"agent-watcher: {name}", f"Codex daemon restart failed: {detail}"[:200])
+        if not await self._reconnected(name, t.mcp_reconnect_timeout_s):
+            shot = await self.act.save_screen(name, "not reconnected after the daemon restart")
+            log.warning("%s: not reconnected after the daemon restart (screen: %s)", name, shot or "not saved")
+        resumed_at = self.now()
+        typed = await self.act.type(name, behavior, T.MCP_RESUME, why="background Codex server restarted")
+        if typed:
+            await self._enter_until_sent(name, render(T.MCP_RESUME), t.mcp_reconnect_timeout_s)
+        mins = round(t.mcp_resume_timeout_s / 60)
+        if not typed or not await self.wait_until(
+                lambda: self._said_since(st, "NOW RESUMED", resumed_at) is not None, t.mcp_resume_timeout_s):
+            self.act.audit(name, behavior, "live", "MCP_NOT_RESUMED", servers,
+                           f"no NOW RESUMED in {mins} min" if typed else "resume prompt not typed")
+            gm = self.gm(st.project) if st.project != LOCAL_PROJECT else None
+            self._tell(st, f"is stuck: it didn't say NOW RESUMED after its background Codex server was restarted. "
+                           f"{f'GM ({gm}): ' if gm else ''}it needs the owner to resume it by hand.")
+            if st.project != LOCAL_PROJECT:
+                await self.notifier.notify(f"agent-watcher: {name}", "Stuck after the MCP daemon restart; resume it")
+            return
+        self.act.audit(name, behavior, "live", "MCP_RESUMED", servers, why)
+        self._tell(st, f"restarted its background Codex server for MCP server {servers}; it resumed work.")
+
     async def _cyber_switch_back(self, st: AgentState) -> None:
         """A good turn on [codex_cyber]: back to the model it had before the block, at the session's effort."""
         back = self.cyber_return.pop(st.name, None)
@@ -1543,6 +1691,8 @@ class Supervisor:
                 st.usage_task = self._spawn(self._read_usage(st), f"usage:{st.name}")
             if self._daemon_check_due(st):
                 self.daemon_tasks[st.name] = self._spawn(self._check_daemon(st), f"daemon:{st.name}")
+            if self._mcp_check_due(st):
+                self.mcp_tasks[st.name] = self._spawn(self._check_mcp(st), f"mcp:{st.name}")
         for name, st in list(self.agents.items()):
             if st.status is Status.DETACHED and not st.busy() and \
                     self.now() - st.detached_since > self.cfg.timing.detached_grace_s:

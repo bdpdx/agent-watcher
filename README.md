@@ -72,6 +72,28 @@ interrupted. A failed update is posted and the owner notified once; the relaunch
 retried at each restart. Between restarts each Codex home is checked every `daemon_check_s` (30 min), and a daemon
 behind the CLI is posted once; it is not updated then, because that would restart it under a running turn.
 
+The daemon also runs the home's MCP servers. When one fails to start (Codex shows "⚠ 1 warning · f2 to view", and
+F2 shows "MCP client for `x` failed to start ... MCP startup incomplete"), restarting the daemon fixes it. With
+`mcp_restart` live, each Codex home's log database (`logs_<n>.sqlite`) is read every `mcp_check_s` (1 min) for
+MCP servers that failed to start since the running daemon started (`app-server-daemon/daemon.pid`). On one, the
+watcher asks the agent to pause as soon as it can and to end its turn with NOW PAUSED; then it restarts the daemon
+(the TUI reconnects to the same session: when it shows "Reconnecting to server…" the watcher waits, and when it gives
+up the watcher presses Ctrl-R) and asks the agent to reply NOW RESUMED and resume work, checking that its Slack watch
+is still up.
+
+Daemons are restarted, here and after `daemon_update`, through the home's systemd user service
+(`com.openai.codex-f1.app-server.service` for `~/.codex-f1`) when it has one, so the daemon gets the unit's working
+directory and environment and stays under systemd; without one (macOS), with `codex app-server daemon restart`. A
+daemon started any other way inherits its caller's directory and environment. The daemon starts the clone's MCP
+servers (in the session's directory) with its own environment, so a server that needs node needs it on the unit's
+`PATH`: a daemon started from an SSH shell without nvm had none, and Codex reported "handshaking with MCP server
+failed: connection closed: initialize response". E.g. a drop-in
+`~/.config/systemd/user/com.openai.codex-f1.app-server.service.d/rezilient.conf` setting a `PATH` that starts with
+`~/.local/libexec/nvm-default` (its `node` runs nvm's default node, so it survives nvm upgrades), plus `REPO_ROOT`. No NOW PAUSED within `mcp_pause_timeout_s` (30 min): the
+daemon isn't restarted and the owner is notified. No NOW RESUMED within `mcp_resume_timeout_s` (5 min): the GM is
+told the agent is stuck and needs the owner to resume it by hand, and the owner is notified. A failure within
+`mcp_restart_cooldown_s` (6 h) of such a restart is posted once and left to the owner.
+
 ## Usage limits
 
 The watcher tracks each agent's plan limits without asking the agent:
@@ -102,6 +124,7 @@ window resets.
 | `cohort_restart` | every 12h (GM-host watcher only), `restart cohort`, `cohort ready` | GM-host types the cohort sync request into the GM's terminal; on `cohort ready` every watcher restarts its agents; the GM restarts last |
 | `gm_assess` | The GM's own `PermissionDenied` / `PermissionRequest` (not refused or owner-only by policy) | The second opinion rules: "Looks project-related" approves it (authorization typed, or Allow pressed) and posts the decision; anything else, or no answer, posts it as owner-only for the owner to `approve` or `deny`. It closes when the same action is asked again, or after `gm_request_expiry_s` (15 min) without a decision |
 | `daemon_update` | Each Codex restart, after the quit; every `daemon_check_s` | Updates a Codex home's background daemon that is behind the CLI (`codex app-server daemon update --from-cli -y`) before the relaunch; between restarts only posts that it is behind |
+| `mcp_restart` | A Codex MCP server failed to start (the home's log, every `mcp_check_s`) | Asks the agent to pause and say NOW PAUSED; restarts its daemon (systemd unit, else `codex app-server daemon restart`); asks it to say NOW RESUMED and resume work; tells the GM it is stuck if it doesn't |
 | `cant_continue` | Claude session-level refusal, or repeated safety refusals with no good turn | Careful-sync request (repeated case), then exit + relaunch with a recovery prompt |
 | `channel` | everything above | Posts reports and restart progress (compactions are only tracked, in `compactions.jsonl`) |
 

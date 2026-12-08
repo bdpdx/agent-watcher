@@ -166,6 +166,16 @@ def codex_context(obj: dict[str, Any]) -> dict[str, Any] | None:
     return {"tokens": tokens, "window": info["model_context_window"]}
 
 
+def codex_agent_text(obj: dict[str, Any]) -> dict[str, Any] | None:
+    """{"text", "phase"} of a message the agent wrote: its commentary during a turn, or the turn's final answer."""
+    p = obj.get("payload") or {}
+    if obj.get("type") != "response_item" or p.get("type") != "message" or p.get("role") != "assistant":
+        return None
+    text = "\n".join(c.get("text") or "" for c in p.get("content") or []
+                     if isinstance(c, dict) and c.get("type") == "output_text")
+    return {"text": text, "phase": p.get("phase") or ""} if text else None
+
+
 def from_codex_main_line(line: str, agent: str | None) -> list[Event]:
     """Events from a line of a Codex main-thread rollout, timed by the line's own timestamp.
 
@@ -193,6 +203,8 @@ def _codex_main_events(obj: dict[str, Any], agent: str | None) -> list[Event]:
         return out
     if (w := codex_rate_limits(obj)) is not None:
         return [Event(E.USAGE, agent, {"windows": w}, source="rollout")]
+    if (said := codex_agent_text(obj)) is not None:
+        return [Event(E.AGENT_TEXT, agent, said, source="rollout")]
     if obj.get("type") != "event_msg":
         return []
     p = obj.get("payload", {})
@@ -313,6 +325,10 @@ CODEX_SCREEN_CAPACITY = re.compile(
     r"|flex capacity unavailable)"
     r"|^\s*[■⚠✗]\s*.*(?:at capacity|overloaded|try again later)", re.I)
 CODEX_WORKING = re.compile(r"esc to interrupt", re.I)
+# After its background server restarts, the TUI shows this until it has reconnected; Enter does nothing until then
+CODEX_RECONNECTING = re.compile(r"Reconnecting to server", re.I)
+# ... and this when it gave up ("■ Automatic reconnect timed out while loading session settings."); Ctrl-R retries
+CODEX_RECONNECT_FAILED = re.compile(r"reconnect timed out", re.I)
 # Notices Codex prints after a turn has ended, which can land below its error: a background agent finishing, a
 # /model change, and the background-terminal count above the composer
 _CODEX_NOTICE = re.compile(r"^(?:• Completed `|• Model changed to |\d+ background terminals? running\b)")

@@ -16,7 +16,8 @@ Mode = Literal["off", "dry", "live"]
 
 # "channel" governs posting to Slack; the rest govern keystrokes.
 BEHAVIORS = ("channel", "capacity", "approvals_block", "approvals_dialog", "restart", "cohort_restart",
-             "cant_continue", "cyber_switch", "usage_check", "assess", "gm_assess", "daemon_update")
+             "cant_continue", "cyber_switch", "usage_check", "assess", "gm_assess", "daemon_update",
+             "mcp_restart")
 
 # Searches and reads that are never project work. Matched against the command and action summary.
 DEFAULT_REFUSE = [
@@ -99,6 +100,13 @@ class Timing:
     menu_timeout_s: float = 5  # how long a /model menu has to appear before the switch backs out
     daemon_check_s: float = 30 * 60  # how often each Codex home's background daemon is checked against the CLI
     daemon_update_timeout_s: float = 300  # how long `codex app-server daemon update` has to finish
+    mcp_check_s: float = 60  # how often each Codex home's log is read for MCP servers that failed to start
+    mcp_pause_timeout_s: float = 30 * 60  # how long an agent has to say NOW PAUSED before its daemon is restarted
+    mcp_reconnect_timeout_s: float = 2 * 60  # how long the TUI has to reconnect after the daemon restart
+    mcp_reconnect_step_s: float = 1  # it counts as reconnected after 3 reads this far apart show it ready
+    mcp_resume_timeout_s: float = 5 * 60  # how long it then has to say NOW RESUMED
+    mcp_restart_cooldown_s: float = 6 * 3600  # an MCP failure this soon after a restart is reported, not restarted
+    daemon_restart_timeout_s: float = 2 * 60  # how long `codex app-server daemon restart` has to finish
     menu_close_timeout_s: float = 60  # how long the effort menu has to close: it waits on the app server, which
     # can be slow exactly when a capacity or routing error has just happened
 

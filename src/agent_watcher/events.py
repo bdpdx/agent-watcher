@@ -25,6 +25,7 @@ class E(str, Enum):
     MESSAGE = "message"  # a message in the agent-watcher channel
     CHANNEL_READY = "channel_ready"  # the watcher found (or was invited to) its channel
     OWNER_KEYSTROKE = "owner_keystroke"  # the owner typed in the agent's tab
+    AGENT_TEXT = "agent_text"  # a message the agent wrote (Codex): data.text, data.phase ("commentary"/"final_answer")
 
 
 class Tier(int, Enum):

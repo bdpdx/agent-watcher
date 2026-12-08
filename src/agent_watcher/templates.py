@@ -27,6 +27,8 @@ class T(str, Enum):
     CONTINUE_CYBER = "CONTINUE_CYBER"
     CYBER_RESET = "CYBER_RESET"
     USAGE_SCREEN = "USAGE_SCREEN"
+    MCP_PAUSE = "MCP_PAUSE"
+    MCP_RESUME = "MCP_RESUME"
 
 
 TEXT: dict[T, str] = {
@@ -55,6 +57,15 @@ TEXT: dict[T, str] = {
         "agent-watcher restart you. Don't retry the blocked request in this session."
     ),
     T.USAGE_SCREEN: "/usage",  # Claude; read, then closed with Esc
+    T.MCP_PAUSE: (  # Codex: an MCP server failed to start; its background server is restarted once it has paused
+        "agent-watcher needs to restart your background Codex server: an MCP server failed to start. Pause as soon "
+        "as possible: stop at the next safe point, let running subagents and commands finish or stop them, and "
+        "start nothing new. Then end your turn with a message that says NOW PAUSED."
+    ),
+    T.MCP_RESUME: (
+        "Your background Codex server was restarted. Reply NOW RESUMED first, then resume work. Check that your "
+        "Slack watch and anything else you had running are still up, and restart them if they aren't."
+    ),
 }
 
 # Prompts passed on the agent's command line at launch.

@@ -196,3 +196,49 @@ async def test_periodic_check_waits_its_interval(world):
     await w.sup.tick()
     await settle()
     assert len(d.calls) == 2  # one per Codex agent, then not again for daemon_check_s
+
+
+def fake_systemctl(tmp_path, loaded=True, restart_rc=0):
+    exe = tmp_path / "bin" / "systemctl"
+    exe.parent.mkdir(exist_ok=True)
+    exe.write_text(f'#!/bin/sh\necho "$*" >> {tmp_path / "systemctl-calls"}\n'
+                   'case "$2" in\n'
+                   f'  show) echo {"loaded" if loaded else "not-found"};;\n'
+                   f'  restart) exit {restart_rc};;\n'
+                   'esac\n')
+    exe.chmod(0o755)
+
+
+async def test_restart_goes_through_the_homes_systemd_unit(tmp_path, monkeypatch):
+    """Through the unit, the daemon gets its directory and environment (REPO_ROOT, node) and stays under systemd."""
+    fake_codex(tmp_path, 'echo "$*" >> ' + str(tmp_path / "codex-calls") + '\n'
+                         'echo \'{"status":"running","cliVersion":"0.174.0"}\'\n')
+    fake_systemctl(tmp_path)
+    monkeypatch.setenv("PATH", str(tmp_path / "bin") + os.pathsep + os.environ["PATH"])
+    home = tmp_path / ".codex-f1"
+    assert await CodexDaemon().restart(home) == (True, "restarted com.openai.codex-f1.app-server.service")
+    assert (tmp_path / "systemctl-calls").read_text().splitlines() == [
+        "--user show -p LoadState --value com.openai.codex-f1.app-server.service",
+        "--user restart com.openai.codex-f1.app-server.service"]
+    assert (tmp_path / "codex-calls").read_text().splitlines() == ["app-server daemon version"]
+    # an update restarts the daemon itself, with the watcher's environment: then through the unit again
+    (tmp_path / "systemctl-calls").unlink()
+    assert (await CodexDaemon().update(home))[0]
+    assert [c.split()[1] for c in (tmp_path / "systemctl-calls").read_text().splitlines()] == \
+        ["show", "show", "restart"]
+
+
+async def test_restart_without_a_unit_uses_the_cli(tmp_path, monkeypatch):
+    fake_codex(tmp_path, 'echo "$*" >> ' + str(tmp_path / "codex-calls") + '\necho restarted\n')
+    fake_systemctl(tmp_path, loaded=False)
+    monkeypatch.setenv("PATH", str(tmp_path / "bin") + os.pathsep + os.environ["PATH"])
+    assert await CodexDaemon().restart(tmp_path / ".codex-x") == (True, "restarted")
+    assert (tmp_path / "codex-calls").read_text().splitlines() == ["app-server daemon restart"]
+
+
+async def test_failed_unit_restart(tmp_path, monkeypatch):
+    fake_codex(tmp_path, "exit 0\n")
+    fake_systemctl(tmp_path, restart_rc=5)
+    monkeypatch.setenv("PATH", str(tmp_path / "bin") + os.pathsep + os.environ["PATH"])
+    ok, detail = await CodexDaemon().restart(tmp_path / ".codex-x")
+    assert not ok and detail.startswith("systemctl restart com.openai.codex-x.app-server.service: rc 5")
