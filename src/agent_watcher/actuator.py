@@ -15,7 +15,8 @@ from pathlib import Path
 from typing import Literal, Protocol
 
 from .config import Mode, ModelRotation, WatcherConfig
-from .detect import CODEX_WORKING as _CODEX_WORKING, codex_status_effort, composer_draft, menu_items, screen_lines
+from .detect import AGY_WORKING as _AGY_WORKING, CODEX_WORKING as _CODEX_WORKING, codex_status_effort, composer_draft, \
+    menu_items, screen_lines
 from .usage import Window, parse_usage_screen
 from .templates import T, launch_command, render
 
@@ -37,6 +38,11 @@ _CODEX_BACKGROUND = re.compile(r"\d+ background terminals? running")
 # Claude's exit menu when scheduled or background work would stop: option 1 must be the highlighted one
 _CLAUDE_BG_MENU = re.compile(r"Background work is running")
 _CLAUDE_BG_EXIT = re.compile(r"^\s*❯\s*1\.\s*Exit and stop tasks", re.M)
+
+
+def _working(kind: str) -> re.Pattern:
+    """What shows on the agent's screen while a turn is in progress."""
+    return {"claude": _CLAUDE_WORKING, "agy": _AGY_WORKING}.get(kind, _CODEX_WORKING)
 
 
 class Terminal(Protocol):
@@ -264,12 +270,11 @@ class Actuator:
         if composer_draft(text, kind) is None:
             return False
         plain = "\n".join(screen_lines(text))
-        working = _CLAUDE_WORKING if kind == "claude" else _CODEX_WORKING
-        return not working.search(plain)
+        return not _working(kind).search(plain)
 
     async def quit(self, agent: str, behavior: str, why: str = "") -> tuple[bool, str]:
         """Quit the agent from an empty prompt box: Codex Esc (if a turn is running), `/stop` (if background
-        terminals run), then `/quit`;
+        terminals run), then `/quit`; agy Esc (if a turn is running), then `/quit` (it stops its background tasks);
         Claude `/quit`, then Enter on "Exit and stop tasks" if its background-work menu appears. (False, why)
         with nothing typed when the prompt box isn't showing or holds a draft."""
         mode = self.cfg.mode(behavior)
@@ -291,9 +296,9 @@ class Actuator:
         if draft:
             return False, f"a draft is in the prompt box: {draft[:80]!r}"
         steps = []
-        if kind == "codex" and _CODEX_WORKING.search("\n".join(screen_lines(text))):
+        if kind in ("codex", "agy") and _working(kind).search("\n".join(screen_lines(text))):
             await self.term.send_raw(agent, ESC)  # a turn still running (the idle wait timed out): interrupt it
-            stopped = await self._screen_shows(agent, _CODEX_WORKING.pattern, want=False,
+            stopped = await self._screen_shows(agent, _working(kind).pattern, want=False,
                                                timeout=3 * self.cfg.timing.menu_timeout_s)
             steps.append("Esc" + ("" if stopped else " (still working)"))
             text = await self.term.screen_text(agent)

@@ -1,10 +1,11 @@
 """Discovery of running agents (no configured list).
 
-Chain, per running `claude` / `codex` process that lives in a tmux pane or an iTerm2 tab:
-  process env  -> AGENT_HOME (CLAUDE_CONFIG_DIR / CODEX_HOME, default ~/.claude / ~/.codex),
+Chain, per running `claude` / `codex` / `agy` process that lives in a tmux pane or an iTerm2 tab:
+  process env  -> AGENT_HOME (CLAUDE_CONFIG_DIR / CODEX_HOME, default ~/.claude / ~/.codex; agy: always ~/.gemini),
                   terminal (TMUX + TMUX_PANE, else ITERM_SESSION_ID)
   process cwd  -> clone
-  home + cwd   -> current session id (Claude: hook session_id, else newest transcript; Codex: newest main rollout)
+  home + cwd   -> current session id (Claude: hook session_id, else newest transcript; Codex: newest main rollout;
+                  agy: hook conversationId, else the conversation agy last used for cwd)
   state.json   -> the listener's cohort registrations for that session: bot name + project
 
 Shell commands go through an injectable runner so everything can be tested with fixtures.
@@ -28,22 +29,42 @@ from .tmux import pane_ref
 
 Runner = Callable[[list[str]], str]
 
+KINDS = ("claude", "codex", "agy")
+# agy (Google's Antigravity CLI) has no setting for another home: ~/.gemini is its only one.
 HOME_VARS = {"claude": "CLAUDE_CONFIG_DIR", "codex": "CODEX_HOME"}
-DEFAULT_HOMES = {"claude": "~/.claude", "codex": "~/.codex"}
+DEFAULT_HOMES = {"claude": "~/.claude", "codex": "~/.codex", "agy": "~/.gemini"}
 _ENV = re.compile(r"(?:^|\s)(CLAUDE_CONFIG_DIR|CODEX_HOME|ITERM_SESSION_ID|TMUX|TMUX_PANE)=(\S+)")
 
 # Codex flags worth keeping when rebuilding a launch command (flag -> takes a value).
 _CODEX_FLAGS = {"--remote": True, "-C": True, "--cd": True, "-m": True, "--model": True, "-c": True,
                 "--config": True, "-p": True, "--profile": True, "-s": True, "--sandbox": True,
                 "-a": True, "--ask-for-approval": True, "--search": False, "--oss": False}
+# agy flags worth keeping (flag -> takes a value). Not the ones that resume a conversation: a relaunch starts a new one.
+_AGY_FLAGS = {"--add-dir": True, "--agent": True, "--dangerously-skip-permissions": False, "--effort": True,
+              "--mode": True, "--model": True, "--project": True, "--sandbox": False, "--settings": True}
+# agy flags that take a value, for finding its subcommand
+_AGY_VALUED = {f for f, v in _AGY_FLAGS.items() if v} | {"--conversation", "-r", "--resume", "--log-file",
+                                                         "--input-format", "--output-format", "--json-schema",
+                                                         "--print-timeout", "-i", "--prompt-interactive"}
 
 
 def one_shot(kind: str, argv: list[str]) -> bool:
-    """A non-interactive run, not an agent session: `claude -p`/`--print`, or `codex exec` (alias `e`). Codex's -p is
-    --profile, so only its subcommand counts: the first argument that isn't a flag or a flag's value."""
+    """A non-interactive run, not an agent session: `claude -p`/`--print`, `codex exec` (alias `e`), or `agy -p` or
+    any agy subcommand (`agy agentapi`, which Slack delivery runs from inside the agent's own pane; `agy usage`, …).
+    Codex's -p is --profile, so only its subcommand counts: the first argument that isn't a flag or a flag's value."""
     args = argv[1:]
     if kind == "claude":
         return any(a in ("-p", "--print") or a.startswith("--print=") for a in args)
+    if kind == "agy":
+        if any(a in ("-p", "--print", "--prompt") or a.startswith(("--print=", "--prompt=")) for a in args):
+            return True
+        i = 0
+        while i < len(args):
+            a = args[i]
+            if not a.startswith("-"):
+                return True  # agy's only positional argument is a subcommand
+            i += 2 if a in _AGY_VALUED else 1
+        return False
     i = 0
     while i < len(args):
         a = args[i]
@@ -142,6 +163,11 @@ def transcript_dir(home: Path, cwd: Path) -> Path:
     return home / "projects" / re.sub(r"[^A-Za-z0-9]", "-", str(cwd))
 
 
+def agy_transcript(home: Path, conversation_id: str) -> Path:
+    """An agy conversation's step log (one JSON step per line)."""
+    return home / "antigravity-cli" / "brain" / conversation_id / ".system_generated" / "logs" / "transcript.jsonl"
+
+
 @dataclass
 class Registration:
     project: str
@@ -165,24 +191,32 @@ class AgentRecord:
         def q(s) -> str:
             return shlex.quote(str(s)).replace("{", "{{").replace("}", "}}")
         default = Path(DEFAULT_HOMES[self.kind]).expanduser()
+        if self.kind == "agy":  # agy takes its first prompt with -i; it reads ~/.gemini on its own
+            return f"cd {q(self.cwd)} && {' '.join(q(x) for x in _kept(self.argv, _AGY_FLAGS, 'agy'))} -i {{prompt}}"
         env = "" if self.home == default else f"{HOME_VARS[self.kind]}={q(self.home)} "
         if self.kind == "claude":
             return f"cd {q(self.cwd)} && {env}claude {{prompt}}"
-        kept = [self.argv[0] if self.argv else "codex"]
-        i = 1
-        while i < len(self.argv):
-            a = self.argv[i]
-            flag, _, val = a.partition("=")
-            if flag in _CODEX_FLAGS:
-                if _CODEX_FLAGS[flag] and not val:
-                    if i + 1 < len(self.argv):
-                        kept += [a, self.argv[i + 1]]
-                    i += 2
-                    continue
-                kept.append(a)
-            i += 1
+        kept = _kept(self.argv, _CODEX_FLAGS, "codex")
         env = f"{HOME_VARS['codex']}={q(self.home)} "  # explicit: start-codex scripts set it
         return f"cd {q(self.cwd)} && {env}{' '.join(q(x) for x in kept)} {{prompt}}"
+
+
+def _kept(argv: list[str], flags: dict[str, bool], exe: str) -> list[str]:
+    """argv's program and the flags in `flags` (with their values), dropping everything else."""
+    kept = [argv[0] if argv else exe]
+    i = 1
+    while i < len(argv):
+        a = argv[i]
+        flag, _, val = a.partition("=")
+        if flag in flags:
+            if flags[flag] and not val:
+                if i + 1 < len(argv):
+                    kept += [a, argv[i + 1]]
+                i += 2
+                continue
+            kept.append(a)
+        i += 1
+    return kept
 
 
 class Discovery:
@@ -190,7 +224,7 @@ class Discovery:
         self.run = run
         self.platform = platform
         self.now = now or (lambda: dt.datetime.now().timestamp())
-        self.hook_sessions: dict[Path, str] = {}  # Claude home -> session id from its latest hook
+        self.hook_sessions: dict[Path, str] = {}  # Claude or agy home -> session id from its latest hook
         self._rollout_meta: dict[Path, dict] = {}
         self._user_rollouts: dict[Path, set[Path]] = {}  # sessions root -> main-thread rollouts seen there
 
@@ -216,7 +250,7 @@ class Discovery:
             return None  # not in a tmux pane or an iTerm2 tab (e.g. the Codex app-server)
         if one_shot(kind, info.argv):
             return None  # e.g. the watcher's own `claude -p` second opinion, which inherits its tmux pane
-        home = Path(env.get(HOME_VARS[kind]) or DEFAULT_HOMES[kind]).expanduser()
+        home = Path(env.get(HOME_VARS.get(kind, "")) or DEFAULT_HOMES[kind]).expanduser()
         return AgentRecord(kind, home, pid, term_id, info.cwd, info.argv)
 
     # ---- sessions -----------------------------------------------------------------------------
@@ -227,6 +261,18 @@ class Discovery:
         d = transcript_dir(home, cwd)
         files = list(d.glob("*.jsonl")) if d.is_dir() else []
         return max(files, key=lambda p: p.stat().st_mtime).stem if files else None
+
+    def agy_session(self, home: Path, cwd: Path) -> str | None:
+        """The conversation agy last used in cwd: its hooks name it, else agy's own record of the latest conversation
+        per workspace."""
+        if home in self.hook_sessions:
+            return self.hook_sessions[home]
+        try:
+            last = json.loads((home / "antigravity-cli" / "cache" / "last_conversations.json").read_text())
+        except (OSError, json.JSONDecodeError):
+            return None
+        sid = last.get(str(cwd)) if isinstance(last, dict) else None
+        return sid if isinstance(sid, str) and sid else None
 
     def codex_sessions(self, home: Path, cwd: Path) -> list[tuple[float, float, str]]:
         """The user sessions under cwd that are recent or still written, as (mtime, started, id), newest written
@@ -291,7 +337,7 @@ class Discovery:
 
     def scan(self) -> list[AgentRecord]:
         records: dict[tuple[Path, str], AgentRecord] = {}
-        for kind in ("claude", "codex"):
+        for kind in KINDS:
             for pid in self._pids(kind):
                 rec = self._proc(pid, kind)
                 if rec is None:
@@ -301,8 +347,8 @@ class Discovery:
                     continue  # one tab may hold a wrapper and its child; keep the parent
                 records[key] = rec
         for rec in records.values():
-            rec.session_id = (self.claude_session(rec.home, rec.cwd) if rec.kind == "claude"
-                              else self.codex_session(rec.home, rec.cwd))
+            rec.session_id = {"claude": self.claude_session, "codex": self.codex_session,
+                              "agy": self.agy_session}[rec.kind](rec.home, rec.cwd)
             rec.regs = self.registrations(rec.home, rec.session_id)
         return list(records.values())
 

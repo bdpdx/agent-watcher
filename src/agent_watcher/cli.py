@@ -1,9 +1,10 @@
 """agent-watcher command line.
 
   agent-watcher run [--config watcher.toml] [--agents agents.toml]
-  agent-watcher hook --kind claude|codex      (called by agent hooks; reads the payload on stdin)
+  agent-watcher hook --kind claude|codex|agy  (called by agent hooks; reads the payload on stdin)
   agent-watcher statusline [--then CMD]       (Claude statusLine command: forwards usage limits, prints CMD's line)
   agent-watcher install-statusline HOME [--dry-run]
+  agent-watcher install-agy-hooks [--dry-run] (adds the agent-watcher group to ~/.gemini/config/hooks.json)
   agent-watcher status | restart <agent>|cohort:<project> | pause [agent] | resume [agent] | usage <agent>
                 [--config watcher.toml]      (finds the daemon's socket in the config's state_dir)
 
@@ -69,13 +70,23 @@ def _use_config_socket(config_path: Path | None = None) -> None:
     os.environ["AGENT_WATCHER_SOCK"] = str(socket_path(Path(state_dir).expanduser()))
 
 
+AGY_HOME = Path("~/.gemini")  # agy's only home
+AGY_HOOK_GROUP = "agent-watcher"
+AGY_HOOK_EVENTS = ("SessionStart", "Stop")
+
+
 def hook(kind: str) -> int:
-    """Forward a hook payload to the daemon. Always exits 0 and prints nothing: it never decides."""
+    """Forward a hook payload to the daemon. Always exits 0 and never decides: it prints nothing, except to agy,
+    which wants a JSON object back from every hook, and gets an empty one."""
+    if kind == "agy":
+        print("{}", flush=True)
     try:
         payload = json.loads(sys.stdin.read() or "{}")
         _use_config_socket()
         if kind == "claude":
             config_dir = os.environ.get("CLAUDE_CONFIG_DIR") or "~/.claude"
+        elif kind == "agy":
+            config_dir = str(AGY_HOME)
         else:
             config_dir = os.environ.get("CODEX_HOME") or "~/.codex"
         _send({"type": "hook", "kind": kind, "config_dir": str(Path(config_dir).expanduser()),
@@ -133,6 +144,35 @@ def install_statusline(home: Path, dry_run: bool) -> int:
     return 0
 
 
+def install_agy_hooks(dry_run: bool, home: Path = AGY_HOME) -> int:
+    """Add (or refresh) the agent-watcher group in agy's hooks.json: SessionStart and Stop forward to the daemon.
+    Other groups (slack-agent-chat's) are kept as they are."""
+    path = home.expanduser() / "config" / "hooks.json"
+    doc = json.loads(path.read_text()) if path.exists() else {}
+    if not isinstance(doc, dict):
+        print(f"{path}: not a JSON object; not changed", file=sys.stderr)
+        return 1
+    exe = shutil.which("agent-watcher") or str(Path(sys.argv[0]).resolve())
+    cmd = f"{shlex.quote(exe)} hook --kind agy"
+    group = {ev: [{"type": "command", "command": cmd, "timeout": 5}] for ev in AGY_HOOK_EVENTS}
+    if doc.get(AGY_HOOK_GROUP) == group:
+        print(f"{path}: already installed")
+        return 0
+    print(f"{path}:\n  before: {json.dumps(doc.get(AGY_HOOK_GROUP))}\n  after:  {json.dumps(group)}")
+    if dry_run:
+        return 0
+    doc[AGY_HOOK_GROUP] = group
+    if path.exists():
+        backup = path.with_name(f"hooks.json.bak-agent-watcher-{time.strftime('%Y%m%d%H%M%S')}")
+        shutil.copy2(path, backup)
+        print(f"  backup: {backup}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(doc, indent=2) + "\n")
+    tmp.replace(path)
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="agent-watcher")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -141,12 +181,13 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--agents", default="agents.toml")
     r.add_argument("-v", "--verbose", action="store_true")
     h = sub.add_parser("hook")
-    h.add_argument("--kind", choices=["claude", "codex"], required=True)
+    h.add_argument("--kind", choices=["claude", "codex", "agy"], required=True)
     sl = sub.add_parser("statusline")
     sl.add_argument("--then", help="the status line command to run and print after forwarding")
     ins = sub.add_parser("install-statusline")
     ins.add_argument("home", help="a Claude config dir, e.g. ~/.claude-a")
     ins.add_argument("--dry-run", action="store_true")
+    sub.add_parser("install-agy-hooks").add_argument("--dry-run", action="store_true")
     ctl = argparse.ArgumentParser(add_help=False)
     ctl.add_argument("--config", type=Path, help="the daemon's watcher.toml (for its state_dir)")
     sub.add_parser("status", parents=[ctl])
@@ -164,6 +205,8 @@ def main(argv: list[str] | None = None) -> int:
         return statusline(args.then)
     if args.cmd == "install-statusline":
         return install_statusline(Path(args.home), args.dry_run)
+    if args.cmd == "install-agy-hooks":
+        return install_agy_hooks(args.dry_run)
     if args.cmd == "run":
         from . import config
         from .daemon import Daemon

@@ -92,10 +92,12 @@ cohort_restart_anchor = "06:00"
 detached_grace_s = 7200         # an agent whose session left its project stays restartable this long
 discovery_sweep_s = 30
 screen_poll_s = 2               # Codex screens are read this often for capacity errors
+agy_usage_poll_s = 600          # `agy usage` is read this often for an agy agent's plan limits
 
 [context]
 report_pct = []                 # post once when an agent's context crosses each mark, e.g. [50, 80] (off: empty)
 claude_window = 1000000
+agy_window = 1000000             # agy's transcript doesn't say its model's window
 
 [policy]
 max_approvals_per_agent_per_hour = 10

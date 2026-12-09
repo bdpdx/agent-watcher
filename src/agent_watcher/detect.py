@@ -21,10 +21,12 @@ SAFETY = re.compile(r"safeguards flagged|flagged this message|usage polic|cyber(
 CAPACITY = re.compile(
     r"overloaded|at capacity|\b529\b|high load|\b50[0234]\b|internal server error|server[_ ]error|"
     r"connection (lost|dropped|error|reset)|ECONNRESET|unable to connect|stream disconnected|"
-    r"went to sleep mid-response|no (usable|safety) verdict|auto mode is unavailable|timed? ?out",
+    r"went to sleep mid-response|no (usable|safety) verdict|auto mode is unavailable|timed? ?out|"
+    r"\bUNAVAILABLE\b|service unavailable|DEADLINE_EXCEEDED",  # Gemini (agy): gRPC status names
     re.I,
 )
-RATE_LIMIT = re.compile(r"hit your .*limit|rate.?limit|usage limit|\b429\b", re.I)
+RATE_LIMIT = re.compile(r"hit your .*limit|rate.?limit|usage limit|\b429\b|RESOURCE_EXHAUSTED|quota exceeded",
+                        re.I)
 # "resets 3:45pm", "resets 4am (America/Los_Angeles)", "resets Oct 30 at 4am", "resets Oct 30, 4am"
 RESET_AT = re.compile(r"(?:resets|try again at|reset at|available again at)\s+(?:([a-z]{3})[a-z]*\.? (\d{1,2}),?(?: at)?\s+)?"
                       r"(\d{1,2})(?::(\d{2}))?\s*([ap])\.?m(?:\s*\(([\w/+-]+)\))?", re.I)
@@ -97,7 +99,9 @@ def classify_error_text(text: str, error_type: str | None, agent: str | None, so
 
 
 def from_hook(event_name: str, payload: dict[str, Any], agent: str | None, kind: str) -> list[Event]:
-    """Events from a Claude Code or Codex hook payload."""
+    """Events from a Claude Code, Codex or agy hook payload."""
+    if kind == "agy":
+        return from_agy_hook(event_name, payload, agent)
     src = f"hook:{event_name}"
     match event_name:
         case "Stop":
@@ -136,6 +140,89 @@ def from_hook(event_name: str, payload: dict[str, Any], agent: str | None, kind:
         case "SessionEnd":
             return [Event(E.SESSION_END, agent, {"reason": payload.get("reason", "")}, source=src)]
     return []
+
+
+def agy_subagent(payload: dict[str, Any]) -> bool:
+    """An agy hook from a subagent's conversation, not the agent's own."""
+    root, conv = payload.get("rootConversationId"), payload.get("conversationId")
+    return bool(root) and root != conv
+
+
+# agy's Stop terminationReason values that end a turn normally (NO_TOOL_CALL: the model answered without a tool call)
+AGY_STOP_ERRORS = {"ERROR", "MAX_TOKEN_BUDGET_EXCEEDED"}
+
+
+def from_agy_hook(event_name: str, payload: dict[str, Any], agent: str | None) -> list[Event]:
+    """Events from an agy hook payload (camelCase fields; ~/.gemini/config/hooks.json). agy has no prompt-submit or
+    permission hooks: a turn's start comes from its transcript."""
+    if agy_subagent(payload):
+        return []
+    src = f"hook:{event_name}"
+    match event_name:
+        case "SessionStart":
+            return [Event(E.SESSION_START, agent, {"source": "startup"}, source=src)]
+        case "Stop":
+            reason = payload.get("terminationReason") or ""
+            err = payload.get("error") or ""
+            data = {"text": err, "reason": reason, "fully_idle": payload.get("fullyIdle")}
+            if reason == "USER_CANCELED":
+                return [Event(E.IDLE, agent, {**data, "aborted": "user_canceled"}, source=src)]
+            if err or reason in AGY_STOP_ERRORS:
+                ev = classify_error_text(f"{err} {reason}".strip(), None, agent, src)
+                if ev:
+                    return [ev]
+            return [Event(E.IDLE, agent, data, source=src)]
+    return []
+
+
+def agy_step_ts(obj: dict[str, Any]) -> float | None:
+    return iso_ts(obj.get("created_at"))
+
+
+def agy_compaction(obj: dict[str, Any]) -> dict[str, Any] | None:
+    """A CHECKPOINT step: agy summarized the conversation's earlier steps (a compaction)."""
+    if obj.get("type") != "CHECKPOINT":
+        return None
+    return {"pre": None, "post": None, "trigger": obj.get("source")}
+
+
+def agy_context_tokens(obj: dict[str, Any]) -> int | None:
+    """Context size after a model call: its uncached plus cached input tokens."""
+    if obj.get("type") != "PLANNER_RESPONSE":
+        return None
+    total = 0
+    for k in ("input_tokens", "cache_read_tokens"):
+        try:
+            total += int(obj.get(k) or 0)
+        except (TypeError, ValueError):
+            pass
+    return total or None
+
+
+# Steps that start (or join) a turn: the owner's prompt, or a system message such as a Slack notice
+_AGY_TURN_START = {"USER_INPUT", "SYSTEM_MESSAGE"}
+
+
+def from_agy_step(line: str, agent: str | None, window: int) -> list[Event]:
+    """Events from a line of an agy transcript.jsonl, timed by the step's created_at. A turn's end and its errors
+    come from the Stop hook."""
+    try:
+        obj = json.loads(line)
+    except json.JSONDecodeError:
+        return []
+    if not isinstance(obj, dict):
+        return []
+    out: list[Event] = []
+    if (c := agy_compaction(obj)) is not None:
+        out = [Event(E.COMPACTION, agent, c, source="transcript")]
+    elif (t := agy_context_tokens(obj)) is not None:
+        out = [Event(E.CONTEXT, agent, {"tokens": t, "window": window}, source="transcript")]
+    elif obj.get("type") in _AGY_TURN_START:
+        out = [Event(E.WORKING, agent, source="transcript")]
+    if (ts := agy_step_ts(obj)) is not None:
+        for ev in out:
+            ev.ts = ts
+    return out
 
 
 def rollout_meta(first_line: str) -> dict[str, Any]:
@@ -370,6 +457,8 @@ def composer_draft(text: str, kind: str) -> str | None:
                 draft = "\n".join(body).strip()
                 return "" if _CLAUDE_PLACEHOLDER.match(draft) else draft
         return None
+    if kind == "agy":
+        return _agy_composer(lines)
     for i in range(len(lines) - 1, -1, -1):
         if re.match(r"^›(\s|$)", lines[i]):
             below = lines[i + 1:i + 8]
@@ -382,6 +471,102 @@ def composer_draft(text: str, kind: str) -> str | None:
             body = [lines[i][1:].strip()] + [ln.strip() for ln in below[:status] if not _RULE.match(ln)]
             draft = "\n".join(b for b in body if b).strip()
             return "" if draft in CODEX_PLACEHOLDERS else draft
+    return None
+
+
+# ---- agy TUI screen ------------------------------------------------------------------------------------
+# agy 1.5.27: the prompt box is "> <text>" between two full-width rules, continuation lines indented; below it a box of
+# background tasks (between rules) can show, then the footer: a hint ("? for shortcuts", "esc to cancel", "Press up to
+# edit queued messages") and "<mode> · <model> · <effort>". Past prompts in the transcript also start with "> " under
+# a shorter rule, so the footer must follow. Its empty box shows the mode's hint as a placeholder.
+_AGY_PLACEHOLDER = re.compile(r"^[\w-]+ mode: .*\(shift\+tab to cycle\)$")
+_AGY_FOOTER = re.compile(r"\? for shortcuts|esc to cancel|Press up to edit queued messages| · ")
+# A turn in progress: a braille spinner line above the prompt box ("⣾  Generating...", "⣷  Running command... 5s")
+AGY_WORKING = re.compile(r"^\s*[\u2801-\u28ff]\s+\S", re.M)
+
+
+def _agy_composer(lines: list[str]) -> str | None:
+    for i in range(len(lines) - 1, 0, -1):
+        if re.match(r"^>(\s|$)", lines[i]) and _RULE.match(lines[i - 1]):
+            end = next((j for j in range(i + 1, len(lines)) if _RULE.match(lines[j])), None)
+            if end is None or not any(_AGY_FOOTER.search(ln) for ln in lines[end + 1:end + 12]):
+                return None  # a menu under it (slash suggestions), or not the prompt box
+            draft = "\n".join([lines[i][1:].strip()] + [ln.strip() for ln in lines[i + 1:end]]).strip()
+            return "" if _AGY_PLACEHOLDER.match(draft) else draft
+    return None
+
+
+# agy's permission prompt: a title ("Command"), a rule, "Requesting permission for:", what it would do (wrapped at
+# any character, so not exact), a question ("Run this command?") and numbered choices ("1. Yes, run command" …
+# "4. No, cancel").
+AGY_DIALOG = re.compile(r"^Requesting permission for:\s*$", re.M)
+
+
+def agy_dialog(text: str) -> dict[str, str] | None:
+    """{"title", "content", "question"} of the permission prompt on screen, else None."""
+    lines = screen_lines(text)
+    start = next((i for i in range(len(lines) - 1, -1, -1) if AGY_DIALOG.match(lines[i])), None)
+    if start is None:
+        return None
+    q = next((j for j in range(start + 1, len(lines)) if lines[j].rstrip().endswith("?")), None)
+    if q is None or not any(re.match(r"^\s*(>\s*)?1\.\s", ln) for ln in lines[q + 1:q + 4]):
+        return None
+    title = lines[start - 2].strip() if start >= 2 and _RULE.match(lines[start - 1]) else ""
+    return {"title": title, "content": "\n".join(ln.strip() for ln in lines[start + 1:q]).strip(),
+            "question": lines[q].strip()}
+
+
+def agy_tool_calls(obj: dict[str, Any]) -> list[tuple[str, dict[str, Any]]] | None:
+    """(name, args) of each tool call in a PLANNER_RESPONSE step (None for other steps). agy writes each argument
+    as a JSON-encoded string ("\"echo hi\"")."""
+    if obj.get("type") != "PLANNER_RESPONSE":
+        return None
+    out = []
+    for c in obj.get("tool_calls") or []:
+        if not isinstance(c, dict) or not c.get("name"):
+            continue
+        args = {}
+        for k, v in (c.get("args") or {}).items():
+            if isinstance(v, str):
+                try:
+                    v = json.loads(v)
+                except json.JSONDecodeError:
+                    pass
+            args[k] = v
+        out.append((c["name"], args))
+    return out
+
+
+def agy_action(name: str, args: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    """An agy tool call as (tool_name, tool_input) like Claude's hooks."""
+    if name == "run_command":
+        return "Bash", {"command": args.get("CommandLine"), "cwd": args.get("Cwd")}
+    if name in ("write_file", "edit_file") and isinstance(args.get("Path"), str):
+        return ("Write" if name == "write_file" else "Edit"), {"file_path": args["Path"]}
+    if name == "read_file" and isinstance(args.get("Path"), str):
+        return "Read", {"file_path": args["Path"]}
+    if name == "call_mcp_tool":
+        tool = f"mcp__{args.get('ServerName', '')}__{args.get('ToolName', '')}"
+        return tool, {"tool_name": tool, "arguments": args.get("Arguments", {})}
+    return name, {k: v for k, v in args.items() if k != "toolSummary"}
+
+
+def _squash(s: str) -> str:
+    return re.sub(r"\s+", "", s)
+
+
+def agy_dialog_action(dialog: dict[str, str], calls: list[tuple[str, dict[str, Any]]]
+                      ) -> tuple[str, dict[str, Any]] | None:
+    """The tool call the permission prompt asks about, from the latest model response's calls: the one whose
+    command or path is what the prompt shows (ignoring the screen's line breaks). None if none matches: the prompt's
+    own text is wrapped at arbitrary characters, so it is never used as the action itself."""
+    shown = _squash(dialog["content"])
+    for name, args in reversed(calls):
+        tool_name, tool_input = agy_action(name, args)
+        for key in ("command", "file_path"):
+            v = tool_input.get(key)
+            if isinstance(v, str) and v and _squash(v) == shown:
+                return tool_name, tool_input
     return None
 
 

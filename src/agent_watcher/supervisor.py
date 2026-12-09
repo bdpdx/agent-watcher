@@ -50,8 +50,15 @@ LOCAL_PROJECT = "local"  # agents of the [local] manage kinds that haven't joine
 
 
 def local_name(home: Path) -> str:
-    """An unregistered agent's name, from its home: ~/.codex-g -> codex-g."""
+    """An unregistered agent's name, from its home: ~/.codex-g -> codex-g; agy's ~/.gemini -> agy."""
+    if home.name == ".gemini":
+        return "agy"
     return home.name.lstrip(".") or str(home)
+
+
+def kind_from_name(name: str) -> str:
+    """A guess at a no-longer-managed agent's kind from its bot name."""
+    return next((k for k in ("claude", "agy") if name.startswith(k)), "codex")
 
 
 class Phase(str, Enum):
@@ -615,6 +622,8 @@ class Supervisor:
     def _usage_expected(self, name: str) -> set[str]:
         if self.cfg.agents[name].kind == "codex":
             return {"weekly"}
+        if self.cfg.agents[name].kind == "agy":
+            return {"session", "week"}  # `agy usage` always lists both
         # not "session": the 5-hour window is often missing (a new session; /usage can open without it)
         return {"week"} | ({"fable"} if self.cfg.mode("usage_check") == "live" else set())
 
@@ -697,7 +706,8 @@ class Supervisor:
         if st.capacity_tries == t.capacity_max_tries:
             self._spawn(self.notifier.notify(f"agent-watcher: {st.name}", f"Still failing after "
                                              f"{st.capacity_tries} retries, still retrying: {text[:100]}"), "notify")
-        then = "Switching model and sending" if self.cfg.codex_rotation and not claude else "Sending"
+        codex = self.cfg.agents[st.name].kind == "codex"
+        then = "Switching model and sending" if self.cfg.codex_rotation and codex else "Sending"
         per_hour = max(1, round(3600 / max(delay, 1)))
         if ev.kind is E.RATE_LIMIT:
             limit = f"its {ev.data['limit']} limit" if ev.data.get("limit") else "a plan limit"
@@ -1041,7 +1051,8 @@ class Supervisor:
         st.compactions = d.get("count") or st.compactions + 1
         st.context_reported.clear()
         kind = self._kind(st)
-        window = st.context_window or (self.cfg.claude_context_window if kind == "claude" else 0)
+        window = st.context_window or {"claude": self.cfg.claude_context_window,
+                                       "agy": self.cfg.agy_context_window}.get(kind, 0)
         if d.get("post") and window:
             st.compaction_floor = round(100 * d["post"] / window)
         else:
@@ -1054,7 +1065,7 @@ class Supervisor:
 
     def _kind(self, st: AgentState) -> str:
         a = self.cfg.agents.get(st.name)
-        return a.kind if a else ("claude" if st.name.startswith("claude") else "codex")
+        return a.kind if a else kind_from_name(st.name)
 
     def _log_compaction(self, rec: dict) -> None:
         try:
@@ -1075,8 +1086,7 @@ class Supervisor:
             return
         by_kind: dict[str, int] = {}
         for name, n in self.cycle_compactions.items():
-            k = self.cfg.agents[name].kind if name in self.cfg.agents else (
-                "claude" if name.startswith("claude") else "codex")
+            k = self.cfg.agents[name].kind if name in self.cfg.agents else kind_from_name(name)
             by_kind[k] = by_kind.get(k, 0) + n
         summary = {"cycle_start": self.cycle_start, "cycle_end": self.cycle_end, "by_kind": by_kind,
                    "by_agent": dict(sorted(self.cycle_compactions.items()))}

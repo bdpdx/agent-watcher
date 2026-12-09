@@ -11,7 +11,7 @@ from typing import Literal
 
 from .assess import AssessConfig
 
-Kind = Literal["claude", "codex"]
+Kind = Literal["claude", "codex", "agy"]
 Mode = Literal["off", "dry", "live"]
 
 # "channel" governs posting to Slack; the rest govern keystrokes.
@@ -46,7 +46,7 @@ def _path(p: str | Path) -> Path:
 class AgentConfig:
     name: str  # agent identity; matches its Slack bot name
     kind: Kind
-    config_dir: Path  # CLAUDE_CONFIG_DIR or CODEX_HOME
+    config_dir: Path  # CLAUDE_CONFIG_DIR, CODEX_HOME, or ~/.gemini (agy)
     clone: Path
     launch: str  # shell command typed at the tab's shell; must contain {prompt}
     worktree_roots: list[Path] = field(default_factory=list)
@@ -106,6 +106,7 @@ class Timing:
     mcp_reconnect_step_s: float = 1  # it counts as reconnected after 3 reads this far apart show it ready
     mcp_resume_timeout_s: float = 5 * 60  # how long it then has to say NOW RESUMED
     mcp_restart_cooldown_s: float = 6 * 3600  # an MCP failure this soon after a restart is reported, not restarted
+    agy_usage_poll_s: float = 10 * 60  # how often `agy usage` is read for an agy agent's plan limits
     daemon_restart_timeout_s: float = 2 * 60  # how long `codex app-server daemon restart` has to finish
     menu_close_timeout_s: float = 60  # how long the effort menu has to close: it waits on the app server, which
     # can be slow exactly when a capacity or routing error has just happened
@@ -141,6 +142,7 @@ class WatcherConfig:
     slack_env_file: Path | None = None  # slack-mcp-server style env file holding the bot + app tokens
     context_report_pct: list[int] = field(default_factory=list)  # [context] report_pct; empty = don't post
     claude_context_window: int = 1_000_000
+    agy_context_window: int = 1_000_000  # [context] agy_window: agy's transcript has no window size
     local_kinds: list[str] = field(default_factory=list)  # kinds managed without a Slack project ([local] manage)
     codex_rotation: ModelRotation | None = None  # [codex_capacity]
     codex_cyber: ModelRotation | None = None  # [codex_cyber]: the model a Codex agent moves to after a cyber block
@@ -166,7 +168,8 @@ class WatcherConfig:
         """A runtime AgentConfig for a discovered agent, with agents.toml overrides applied."""
         o = self.overrides.get(name, {})
         if "launch" not in o and (script := self.start_script_for(name)):
-            launch = f"{shlex.quote(str(script))} {{prompt}}"  # it sets the home and repo itself
+            prompt = "-i {prompt}" if kind == "agy" else "{prompt}"  # agy takes its first prompt with -i
+            launch = f"{shlex.quote(str(script))} {prompt}"  # it sets the home and repo itself
         return AgentConfig(
             name=name, kind=kind, config_dir=home, clone=clone,
             launch=o.get("launch", launch),
@@ -195,11 +198,15 @@ DEFAULT_KEYS: dict[Kind, Keys] = {
     "claude": Keys(allow="1", deny="\x1b", dialog_regex=r"Do you want to (proceed|make this edit|create|run)"),
     # Codex approval overlay: y approves once, Esc declines.
     "codex": Keys(allow="y", deny="\x1b", dialog_regex=r"(Allow|Approve).*\?"),
+    # agy permission prompt: "1. Yes, run command" … "4. No, cancel" (the agent is told it was declined; Esc only
+    # interrupts). Either way agy ends the turn.
+    "agy": Keys(allow="1", deny="4", dialog_regex=r"(?m)^Requesting permission for:\s*$"),
 }
 
 DEFAULT_PROCESS_NAMES: dict[Kind, list[str]] = {
     "claude": ["claude", "node"],
     "codex": ["codex"],
+    "agy": ["agy"],
 }
 
 
@@ -275,6 +282,7 @@ def load(watcher_path: Path, agents_path: Path | None = None) -> WatcherConfig:
         overrides=load_overrides(agents_path),
         context_report_pct=list(raw.get("context", {}).get("report_pct", [])),
         claude_context_window=int(raw.get("context", {}).get("claude_window", 1_000_000)),
+        agy_context_window=int(raw.get("context", {}).get("agy_window", 1_000_000)),
         local_kinds=local_kinds,
         codex_rotation=rotation("codex_capacity", need_efforts=True),
         codex_cyber=rotation("codex_cyber", need_efforts=False),

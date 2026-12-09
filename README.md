@@ -1,6 +1,6 @@
 # agent-watcher
 
-agent-watcher is a process helper for CLI coding agents (Claude Code and Codex) running in tmux panes or, on
+agent-watcher is a process helper for CLI coding agents (Claude Code, Codex and agy) running in tmux panes or, on
 macOS, iTerm2 tabs. It runs on macOS and Linux. It learns what each agent is doing from its **hooks and session logs**, reports to one Slack channel
 per project, `#<project>__agent-watcher`, and carries out decisions from that project's **GM** (and the owner) by
 typing a small fixed set of strings into the agents' terminals. It is not a project worker. No Slack text and no
@@ -15,9 +15,11 @@ The watcher follows a **1:1:1 rule: one agent home ↔ one bot ↔ one project**
 
 - **Projects** are the `*__agent-watcher` channels this watcher's bot belongs to. Invite the bot to a
   project's channel and the watcher serves it; remove it and it stops.
-- **Agents** are found by scanning running `claude` / `codex` processes that run in a tmux pane or an iTerm2
+- **Agents** are found by scanning running `claude` / `codex` / `agy` processes that run in a tmux pane or an iTerm2
   tab. Each process's environment gives its home (`CLAUDE_CONFIG_DIR` / `CODEX_HOME`, default `~/.claude` /
-  `~/.codex`) and terminal (`TMUX` + `TMUX_PANE`, else `ITERM_SESSION_ID`); its working directory is its clone.
+  `~/.codex`; agy's is always `~/.gemini`, so a machine runs at most one agy agent) and terminal (`TMUX` +
+  `TMUX_PANE`, else `ITERM_SESSION_ID`); its working directory is its clone. agy's session is its conversation:
+  the one its hooks name, else the one agy last used in that directory (`antigravity-cli/cache/last_conversations.json`).
   tmux wins when both are set, since a tmux server started from iTerm2 passes that tab's id to every pane.
 - An agent is **managed exactly while its current session is registered in a watched project**, per its
   Slack listener's state (`<home>/slack-agent-chat/state.json`), i.e. after `chat project join`. Before
@@ -102,6 +104,8 @@ The watcher tracks each agent's plan limits without asking the agent:
 - **Claude:** the session (5-hour) and weekly windows come from the status line JSON (`rate_limits`). Run
   `agent-watcher install-statusline <home>` once per Claude home. It backs up `settings.json` and wraps any
   existing status line command, which still prints as before.
+- **agy:** `agy usage` (a plain command, nothing typed) every `agy_usage_poll_s` (10 min): Gemini's five-hour
+  (`session`) and weekly (`week`) windows, and the ones the Claude and GPT models in agy share.
 - **Claude per-model weeks (Fable):** these are only on the `/usage` screen. With `usage_check` live, the
   watcher types `/usage` into an idle Claude, reads it, and closes it with Esc. It does this daily below 50%
   used, then every 6h, 2h (80%), 1h (90%) and 30m (95%).
@@ -118,7 +122,7 @@ window resets.
 | Behavior (`[modes]`) | Trigger | Action |
 |---|---|---|
 | `approvals_block` | Claude `PermissionDenied` hook; Codex auto-review denial (guardian rollout) | Policy lists first: own-clone git (except `git push`; git in project-state always goes to the GM) and `auto_approve` → authorize now; `refuse` / `owner_only` → owner decides; everything else → posted for the GM. On approve, it submits right away (mid-turn if needed; a draft in the prompt box is set aside and restored) "You are authorized to perform … If the action still needs to be performed retry it." |
-| `approvals_dialog` | Claude `PermissionRequest` (a real dialog) | Same decision; presses Allow or Deny, only when the dialog is visibly on screen |
+| `approvals_dialog` | Claude `PermissionRequest` (a real dialog); agy's permission prompt on screen | Same decision; presses Allow or Deny, only when the dialog is visibly on screen |
 | `capacity` | `StopFailure` (overload, 5xx, disconnect, plan limit); Codex rollout errors; Codex capacity errors on screen | Posts it, waits (30s, backing off, or until the limit resets), switches the Codex model if `[codex_capacity]` is set, types `continue`. A Claude plan limit (session, weekly, per-model) is posted once with its reset time (from the error, else the status line); Claude continues by itself then, so `continue` is typed only if it is still idle `claude_limit_grace_s` later |
 | `restart` | `restart <agent>` or `move <agent> <project>` from the GM/owner | `/stop` (Codex, background terminals) and `/quit` (Claude: "Exit and stop tasks") → pre-launch commands → relaunch through the start script with "join project <project>"; done when the new session registers there. Skipped (and reported) while the agent's binary is quarantined after an update, since macOS would hold the relaunch on a desktop dialog: clear the flag after updates, once the signature checks out (e.g. in the job that runs `brew upgrade`) |
 | `cohort_restart` | every 12h (GM-host watcher only), `restart cohort`, `cohort ready` | GM-host types the cohort sync request into the GM's terminal; on `cohort ready` every watcher restarts its agents; the GM restarts last |
@@ -168,6 +172,22 @@ Thread replies count only under the watcher's own posts. Refused and owner-only 
    ```
    It exits 0 at once, prints nothing and decides nothing. Codex needs no hooks: its errors, denials,
    context size and compactions come from its rollout files.
+
+   **agy hooks.** `agent-watcher install-agy-hooks` adds an `agent-watcher` group to `~/.gemini/config/hooks.json`
+   (backed up first; slack-agent-chat's group is kept): `SessionStart` (its conversation id) and `Stop` (the turn
+   ended: idle, or an error to retry). agy has no prompt-submit or permission hooks; a turn's start, context size and
+   compactions (`CHECKPOINT` steps) come from the conversation's
+   `antigravity-cli/brain/<id>/.system_generated/logs/transcript.jsonl`. A relaunch passes the join prompt with
+   `-i` (`start-agy -i 'join project …'`). `SessionStart` fires with a conversation's first prompt, not at launch.
+
+   **agy's terminal.** Its prompt box is `> <text>` between two rules with the footer (`? for shortcuts …
+   accept-edits · Gemini 4 Neon · high`) below; a turn in progress shows a braille spinner line above it. A restart
+   presses Esc if a turn is running, then types `/quit` (agy stops its background tasks itself). agy has no permission
+   hook, so its permission prompt ("Requesting permission for: … Run this command?") is read from the screen every
+   `screen_poll_s`; the action is the matching tool call in the transcript (the prompt wraps the command at any
+   character, so its own text is never used), and Allow / Deny press `1` / `4` ("No, cancel": the agent is told it
+   was declined). With `toolPermission = "always-proceed"` agy asks only for ask rules and edits outside its
+   workspace. Not done: capacity errors on screen (the `Stop` hook's error covers turns that end on one).
 6. **Notifications.** Owner notifications use macOS notifications, or `notify-send` on a Linux desktop
    (`libnotify-bin`), and always go to `watcher.log`. On a machine with no desktop, set `[notify] command` in
    `watcher.toml` or anything sent only there is seen only in the log.

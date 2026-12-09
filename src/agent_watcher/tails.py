@@ -7,6 +7,9 @@ compactions; guardian threads give reviewer denials.
 
 Claude: the transcript named by `transcript_path` in hook payloads gives context size and compactions.
 
+agy: each conversation's transcript.jsonl (one step per line) gives context size, compactions (CHECKPOINT steps)
+and the start of each turn.
+
 When a log is first seen mid-session, it is scanned once so the compaction count and context size
 since the session started are known (a "baseline" event), then followed from the end.
 """
@@ -22,8 +25,10 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 from .config import AgentConfig, WatcherConfig
-from .detect import (GuardianReview, claude_compaction, claude_context_tokens, codex_compaction, codex_context,
-                     from_codex_main_line, iso_ts, rollout_meta)
+from .detect import (GuardianReview, agy_compaction, agy_context_tokens, agy_step_ts, agy_tool_calls,
+                     claude_compaction,
+                     claude_context_tokens, codex_compaction, codex_context, from_agy_step, from_codex_main_line,
+                     iso_ts, rollout_meta)
 from .discovery import rollout_files
 from .events import E, Event
 from .usage import codex_rate_limits
@@ -111,6 +116,27 @@ def claude_baseline(path: Path, window: int) -> Baseline:
                 b.count += 1
             elif (t := claude_context_tokens(obj)) is not None:
                 b.tokens = t
+    return b
+
+
+def agy_baseline(path: Path, window: int) -> Baseline:
+    b = Baseline(window=window)
+    with path.open() as f:
+        for line in f:
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            if b.started_at is None:
+                b.started_at = agy_step_ts(obj)
+            if agy_compaction(obj) is not None:
+                b.count += 1
+            elif (t := agy_context_tokens(obj)) is not None:
+                b.tokens = t
+            if (calls := agy_tool_calls(obj)) is not None:
+                b.extra["calls"] = calls
     return b
 
 
@@ -207,7 +233,7 @@ class RolloutTailer:
 
 
 class ClaudeTranscriptTailer:
-    """Follows the current transcript of each managed Claude agent (path from discovery or hook payloads)."""
+    """Follows the current transcript of each managed Claude or agy agent (path from discovery or hook payloads)."""
 
     def __init__(self, cfg: WatcherConfig, emit: Emit, poll_s: float = 2.0):
         self.cfg = cfg
@@ -215,16 +241,24 @@ class ClaudeTranscriptTailer:
         self.poll_s = poll_s
         self.tails: dict[str, _Tail] = {}
         self.counts: dict[str, int] = {}
+        self.kinds: dict[str, str] = {}
+        self.calls: dict[str, list] = {}  # agy agent -> the tool calls of its latest model response
 
-    async def follow(self, agent: str, transcript_path: str | None) -> None:
+    def last_calls(self, agent: str) -> list:
+        return self.calls.get(agent, [])
+
+    async def follow(self, agent: str, transcript_path: str | None, kind: str = "claude") -> None:
         if not transcript_path:
             return
         path = Path(transcript_path).expanduser()
         cur = self.tails.get(agent)
         if (cur and cur.path == path) or not path.exists():
             return
-        base = claude_baseline(path, self.cfg.claude_context_window)
+        base = (agy_baseline(path, self.cfg.agy_context_window) if kind == "agy"
+                else claude_baseline(path, self.cfg.claude_context_window))
         self.counts[agent] = base.count
+        self.kinds[agent] = kind
+        self.calls[agent] = base.extra.get("calls", [])
         self.tails[agent] = _Tail(path, path.stat().st_size)
         for ev in base.events(agent, "transcript"):
             await self.emit(ev)
@@ -232,10 +266,25 @@ class ClaudeTranscriptTailer:
     def unfollow(self, agent: str) -> None:
         self.tails.pop(agent, None)
         self.counts.pop(agent, None)
+        self.kinds.pop(agent, None)
+        self.calls.pop(agent, None)
 
     async def scan_once(self) -> None:
         for agent, tail in list(self.tails.items()):
+            agy = self.kinds.get(agent) == "agy"
             for line in tail.read_lines():
+                if agy:
+                    try:
+                        if (calls := agy_tool_calls(json.loads(line))) is not None:
+                            self.calls[agent] = calls
+                    except (json.JSONDecodeError, AttributeError):
+                        pass
+                    for ev in from_agy_step(line, agent, self.cfg.agy_context_window):
+                        if ev.kind is E.COMPACTION:
+                            self.counts[agent] = self.counts.get(agent, 0) + 1
+                            ev.data["count"] = self.counts[agent]
+                        await self.emit(ev)
+                    continue
                 try:
                     obj = json.loads(line)
                 except json.JSONDecodeError:

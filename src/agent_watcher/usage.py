@@ -4,6 +4,7 @@ Sources (no keystrokes except the last):
   Codex   rollout token_count events carry rate_limits.primary (the weekly window).
   Claude  the status line command's JSON carries rate_limits.five_hour and .seven_day; `agent-watcher statusline`
           forwards it. The per-model weekly window (Fable) is only on the /usage screen, read on a schedule.
+  agy     `agy usage` prints each model family's five-hour and weekly windows; read on a schedule (no keystrokes).
 
 Posting: one line per agent when it joins (or the watcher comes online), then quiet until a window has 25% or
 less left; one post at each crossing of the `report_left_pct` marks, and one when a reported window resets.
@@ -16,7 +17,8 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
-LABELS = {"session": "session", "week": "week", "weekly": "weekly", "fable": "Fable week"}
+LABELS = {"session": "session", "week": "week", "weekly": "weekly", "fable": "Fable week",
+          "other_session": "Claude/GPT session", "other_week": "Claude/GPT week"}
 CLAUDE_WINDOWS = {"five_hour": "session", "seven_day": "week"}
 
 
@@ -61,6 +63,34 @@ def claude_rate_limits(payload: dict[str, Any], now: float | None = None) -> dic
         w = (payload.get("rate_limits") or {}).get(src)
         if isinstance(w, dict) and w.get("used_percentage") is not None:
             out[key] = Window(float(w["used_percentage"]), w.get("resets_at"), now)
+    return out
+
+
+# ---- `agy usage` --------------------------------------------------------------------------------------
+
+# "Gemini Models\tWeekly Limit Remaining\t100%\t2026-12-16T06:17:58Z"; the reset is empty while nothing is used.
+# Gemini's windows are "session" and "week"; the Claude and GPT models agy also offers share "other_*" ones.
+_AGY_WINDOWS = {"five hour": "session", "weekly": "week"}
+
+
+def parse_agy_usage(text: str, now: float | None = None) -> dict[str, Window]:
+    now = dt.datetime.now().timestamp() if now is None else now
+    out: dict[str, Window] = {}
+    for line in text.splitlines():
+        cols = [c.strip() for c in line.split("\t")]
+        if len(cols) < 3 or not (m := re.fullmatch(r"(\d{1,3})%", cols[2])):
+            continue
+        window = _AGY_WINDOWS.get(cols[1].lower().removesuffix(" limit remaining").strip())
+        if window is None:
+            continue
+        key = window if cols[0].lower().startswith("gemini") else f"other_{window}"
+        resets = None
+        if len(cols) > 3 and cols[3]:
+            try:
+                resets = dt.datetime.fromisoformat(cols[3].replace("Z", "+00:00")).timestamp()
+            except ValueError:
+                pass
+        out.setdefault(key, Window(100 - float(m.group(1)), resets, now))
     return out
 
 
