@@ -144,6 +144,19 @@ async def test_two_processes_on_one_home_warn(world):
     assert any("1:1:1 violation" in t for t in w.chan.texts(P1)) and w.notes.notes
 
 
+async def test_two_processes_on_a_home_outside_the_cohort_are_left_alone(world):
+    """2026-12-09: ~/.claude-p (the owner's own sessions, never in a project) drew a 1:1:1 warning and notification
+    on every watcher start."""
+    w = await world()
+    home = w.tmp / "home-claude-p"
+    for n, tab in (("claude-p", "TAB-p1"), ("claude-p2", "TAB-p2")):
+        w.records[n] = record(w.tmp, n, None, session=n, tab=tab, home=home)
+    w.scan()
+    await settle()
+    assert not any("1:1:1" in t for t in w.chan.texts(P1)) and not w.notes.notes
+    assert not any(st.home == home for st in w.sup.agents.values())
+
+
 async def test_session_in_two_projects_warns(world):
     w = await world(projects=(P1, P2))
     r = w.records["codex-g"]

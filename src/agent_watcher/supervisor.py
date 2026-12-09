@@ -445,6 +445,9 @@ class Supervisor:
 
         for home, recs in by_home.items():
             mine = [n for n, st in self.agents.items() if st.home == home]
+            if len(recs) > 1 and not mine and not any(g.project in watched for r in recs for g in r.regs) \
+                    and not any(r.kind in self.cfg.local_kinds for r in recs):
+                continue  # not the cohort's: sessions on a home that's in no watched project aren't watched at all
             if len(recs) > 1:
                 names = sorted({g.agent for r in recs for g in r.regs})
                 self._warn(f"home:{home}", next((r.regs[0].project for r in recs if r.regs), None),
