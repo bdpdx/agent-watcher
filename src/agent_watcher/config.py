@@ -154,11 +154,12 @@ class WatcherConfig:
     notify_command: list[str] = field(default_factory=list)  # [notify] command: argv for owner notifications
     start_script: str | None = None  # [launch] start_script, e.g. "~/.bin/start-{agent}": relaunch through it
 
-    def start_script_for(self, name: str) -> Path | None:
-        """The agent's start script, when [launch] start_script is set and the file is there and executable."""
+    def start_script_for(self, name: str, kind: str = "") -> Path | None:
+        """The agent's start script, when [launch] start_script is set and the file is there and executable. agy has
+        one home, so its script is start-agy whatever the agent's name."""
         if not self.start_script:
             return None
-        path = _path(self.start_script.replace("{agent}", name))
+        path = _path(self.start_script.replace("{agent}", "agy" if kind == "agy" else name))
         return path if path.is_file() and os.access(path, os.X_OK) else None
 
     def gm_json(self, project: str) -> Path:
@@ -167,7 +168,7 @@ class WatcherConfig:
     def agent_config(self, name: str, kind: Kind, home: Path, clone: Path, launch: str) -> AgentConfig:
         """A runtime AgentConfig for a discovered agent, with agents.toml overrides applied."""
         o = self.overrides.get(name, {})
-        if "launch" not in o and (script := self.start_script_for(name)):
+        if "launch" not in o and (script := self.start_script_for(name, kind)):
             prompt = "-i {prompt}" if kind == "agy" else "{prompt}"  # agy takes its first prompt with -i
             launch = f"{shlex.quote(str(script))} {prompt}"  # it sets the home and repo itself
         return AgentConfig(
