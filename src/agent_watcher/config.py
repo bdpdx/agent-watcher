@@ -149,6 +149,9 @@ class WatcherConfig:
     codex_cyber_agents: list[str] | None = None  # [codex_cyber] agents: who has access to it; None = every agent
     usage_report_left_pct: list[int] = field(default_factory=lambda: [25, 15, 10, 5])  # [usage] report_left_pct
     usage_intro_wait_s: float = 15 * 60  # post the join line with what's known after this long
+    usage_pace_band: float = 0.15  # [usage] pace_band_pct: ON within this of the pace that uses up what's left at reset
+    usage_pace_settle_s: float = 3600  # [usage] pace_settle_s: a new pace flag is posted once it has held this long
+    usage_pace_summary_at: str | None = "09:00"  # [usage] pace_summary_at: local time of the daily pace post; "" = off
     gm_usage_delay_s: float = 60  # when the GM joins, wait this long for readings, then post every agent's usage
     assess: "AssessConfig" = field(default_factory=lambda: AssessConfig())  # [assess]: second opinion on requests
     notify_command: list[str] = field(default_factory=list)  # [notify] command: argv for owner notifications
@@ -211,6 +214,19 @@ DEFAULT_PROCESS_NAMES: dict[Kind, list[str]] = {
 
 
 CHANNEL_SUFFIX = "__agent-watcher"
+
+
+def _hhmm_setting(v: str | None) -> str | None:
+    """A local clock time setting ("9:00" or "09:00") as "HH:MM"; empty is off."""
+    if not v:
+        return None
+    try:
+        h, m = (int(x) for x in str(v).split(":"))
+    except ValueError:
+        raise ValueError(f"not a time of day (HH:MM): {v!r}") from None
+    if not (0 <= h < 24 and 0 <= m < 60):
+        raise ValueError(f"not a time of day (HH:MM): {v!r}")
+    return f"{h:02d}:{m:02d}"
 
 
 def load_overrides(path: Path | None) -> dict[str, dict]:
@@ -291,6 +307,9 @@ def load(watcher_path: Path, agents_path: Path | None = None) -> WatcherConfig:
         start_script=raw.get("launch", {}).get("start_script") or None,
         assess=AssessConfig(**{k: v for k, v in raw.get("assess", {}).items()
                                if k in ("model", "claude", "config_dir", "timeout_s")}),
+        usage_pace_band=float(raw.get("usage", {}).get("pace_band_pct", 15)) / 100,
+        usage_pace_settle_s=float(raw.get("usage", {}).get("pace_settle_s", 3600)),
+        usage_pace_summary_at=_hhmm_setting(raw.get("usage", {}).get("pace_summary_at", "09:00")),
         usage_report_left_pct=sorted((int(x) for x in raw.get("usage", {}).get("report_left_pct", [25, 15, 10, 5])),
                                      reverse=True),
     )

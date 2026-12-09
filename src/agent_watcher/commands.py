@@ -9,6 +9,7 @@ Commands (top level, case-insensitive; a leading @mention is allowed):
   pause <agent|all>          stop acting for an agent (or this whole watcher)
   resume <agent|all>
   status [agent]
+  usage [agent]              each agent's plan windows, plus its pools' burn rate, projected zero and pace
   approve <event-id> [note]  decide a pending approval by id
   gm <agent>                 <agent> is now the project's GM (the owner, the current GM, or <agent> itself)
   grant <agent> <task>       type an authorization for <task> into <agent> ("grant codex-g1 authorization for ...")
@@ -31,12 +32,12 @@ APPROVE_WORDS = {"approve", "approved", "allow", "yes", "y", "ok", "authorize", 
 DENY_WORDS = {"deny", "denied", "no", "n", "reject", "decline"}
 
 VERBS = ("restart", "move", "cohort", "continue", "pause", "resume", "status", "approve", "deny", "authorize", "gm",
-         "grant")
+         "grant", "usage")
 
 
 @dataclass
 class Command:
-    verb: str  # approve | deny | restart | move | restart_cohort | cohort_ready | continue | pause | resume | status | gm | grant | unknown
+    verb: str  # approve | deny | restart | move | restart_cohort | cohort_ready | continue | pause | resume | status | usage | gm | grant | unknown
     agent: str | None = None  # agent name, or "all" for pause/resume
     event_id: str | None = None  # "B-0142"
     event_bot: str | None = None  # "agent-watcher-a" when the id was qualified
@@ -113,6 +114,8 @@ def parse(text: str, self_user_id: str = "", in_thread: bool = False) -> Command
             return Command("grant", agent=rest[0].lower().rstrip(".,:!"), note=" ".join(task), mentioned=is_mentioned)
     elif w0 == "gm" and len(rest) == 1:
         return Command("gm", agent=rest[0].lower().rstrip(".,!"), mentioned=is_mentioned)
+    elif w0 == "usage":
+        return Command("usage", agent=rest[0].lower().rstrip(".,!") if rest else None, mentioned=is_mentioned)
     elif w0 == "status":
         return Command("status", agent=rest[0].lower().rstrip(".,!") if rest else None, mentioned=is_mentioned)
 
@@ -122,6 +125,6 @@ def parse(text: str, self_user_id: str = "", in_thread: bool = False) -> Command
 
 
 HELP = ("Commands: `restart <agent>`, `move <agent> <project>`, `restart cohort`, `cohort ready`, `continue <agent>`, "
-        "`pause <agent|all>`, `resume <agent|all>`, `status [agent]`, `approve <id>`, `deny <id>`, `gm <agent>`, "
+        "`pause <agent|all>`, `resume <agent|all>`, `status [agent]`, `usage [agent]`, `approve <id>`, `deny <id>`, `gm <agent>`, "
         "`grant <agent> <task>`; "
         "or reply `approve` / `deny` in an event's thread.")

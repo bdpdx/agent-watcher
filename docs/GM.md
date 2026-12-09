@@ -38,6 +38,11 @@ still restart or move it. Watchers say `Now watching <agent>` and `No longer wat
   (`Usage, for <gm>: …`) about a minute after you join or post `gm <your name>`, so a fresh session sees them
   without reading back.
   After that, only when a window gets low (25/15/10/5% left) or resets.
+- **Pace**: per weekly pool (each Claude agent's week, each Codex account's weekly, agy's Gemini and Claude/GPT
+  weeks), `Pace ON → AHEAD: …` when its flag changes, and `Usage pace today:` once a day. Each line gives the burn in
+  %/h over 1 h and 6 h, when it reaches zero at the 6 h rate vs. its reset, and the flag: AHEAD (runs out before the
+  reset), ON (within ±15% of using exactly what's left by then), BEHIND (would leave part of the plan unused).
+  Post `usage` (or `usage <agent>`) for the current lines at any time.
 - **Restart progress**, a hello line when a watcher comes online (`agent-watcher-a online: watching …`),
   and `cohort done: …` reports.
 
@@ -86,6 +91,7 @@ Unanswered items notify the owner after 15 minutes.
 | `pause <agent>` / `resume <agent>` | Stop or resume watcher actions for one agent. `pause all` / `resume all` pauses or resumes one watcher entirely. |
 | `gm <agent>` | `<agent>` is now the project's GM. Post it when you become GM (`gm <your name>`), or when you hand over (`gm <successor>`); the owner can post it too. Each watcher confirms with `The GM is now <agent>.` and invites that agent to this channel. |
 | `status` / `status <agent>` | Each watcher replies with its agents' state, context use, compaction count, and pending items. |
+| `usage` / `usage <agent>` | Each watcher replies with its agents' plan windows, then each pool's burn (%/h, 1 h and 6 h), projected zero vs. reset, and pace flag. |
 
 Commands only reach agents in this channel's project, and are handled by the watcher that runs the agent; the
 others ignore them. Anything that

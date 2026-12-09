@@ -8,6 +8,10 @@ Sources (no keystrokes except the last):
 
 Posting: one line per agent when it joins (or the watcher comes online), then quiet until a window has 25% or
 less left; one post at each crossing of the `report_left_pct` marks, and one when a reported window resets.
+
+Pace (weekly pools only): each pool's readings over the last hours give its burn rate (%/h over 1h and 6h), when it
+would reach 0 at the 6h rate, and a flag against the pace that would use exactly what's left by the reset:
+AHEAD (reaches 0 before the reset), ON (within `band` of it), BEHIND (would leave part of the plan unused).
 """
 
 from __future__ import annotations
@@ -156,13 +160,15 @@ def scrape_interval(used_pct: float | None) -> float:
     return next(every for at, every in SCRAPE_EVERY if used_pct >= at)
 
 
-def fmt_reset(ts: float | None, now: float) -> str:
-    if not ts:
-        return "reset time unknown"
+def fmt_when(ts: float, now: float) -> str:
     at = dt.datetime.fromtimestamp(ts)
     today = dt.datetime.fromtimestamp(now).date()
     clock = at.strftime("%-I:%M %p")
-    return f"resets {clock}" if at.date() == today else f"resets {at.strftime('%a %b %-d')} {clock}"
+    return clock if at.date() == today else f"{at.strftime('%a %b %-d')} {clock}"
+
+
+def fmt_reset(ts: float | None, now: float) -> str:
+    return f"resets {fmt_when(ts, now)}" if ts else "reset time unknown"
 
 
 def fmt_window(key: str, w: Window, now: float) -> str:
@@ -197,3 +203,111 @@ def update(u: AgentUsage, fresh: dict[str, Window], marks: list[int]) -> list[tu
             u.reported_level[key] = 101
             changes.append((key, "reset"))
     return changes
+
+
+# ---- pace: burn rate, projected zero, AHEAD / ON / BEHIND ------------------------------------------------
+
+PACE_WINDOWS = {"claude": ("week",), "codex": ("weekly",), "agy": ("week", "other_week")}
+AGY_POOL_LABELS = {"week": "Gemini week", "other_week": "Claude/GPT week"}
+BURN_HOURS = (1, 6)
+KEEP_S = 7 * 3600  # history kept per pool (the 6h burn needs the reading from just before 6h ago)
+THIN_S = 120  # at most one reading per this long is kept
+
+
+@dataclass
+class Pool:
+    """One plan window that drains as its agents work: a Claude agent's week, a Codex account's weekly (shared by
+    every home logged into it), agy's Gemini week or its Claude/GPT week."""
+    samples: list[list[float | None]] = field(default_factory=list)  # [observed_at, used %, resets_at], oldest first
+    flag: str | None = None  # the pace flag last settled (posted on change)
+    candidate: str | None = None  # a different flag seen since `candidate_since`, not settled yet
+    candidate_since: float = 0
+
+    def record(self, w: Window) -> None:
+        if self.samples:
+            t, used, resets = self.samples[-1]
+            if w.observed_at <= t:
+                return  # older than what's known (e.g. another home of the account read its rollout late)
+            moved = bool(w.resets_at and resets and abs(w.resets_at - resets) > 3600)
+            if moved or w.used_pct < used - 1:  # a new window: what came before says nothing about it
+                self.samples = []
+                if moved and resets < w.observed_at:  # it started at the old reset, empty
+                    self.samples.append([resets, 0.0, w.resets_at])
+        new = [w.observed_at, w.used_pct, w.resets_at]
+        if len(self.samples) >= 2 and w.observed_at - self.samples[-2][0] < THIN_S:
+            self.samples[-1] = new
+        else:
+            self.samples.append(new)
+        cut = w.observed_at - KEEP_S
+        while len(self.samples) > 1 and self.samples[1][0] <= cut:
+            self.samples.pop(0)  # keeps the last reading at or before the cut: the value 6h ago
+
+    def burn(self, hours: float, now: float) -> float | None:
+        """%/h over the last `hours`, or None with less than half of that span of readings."""
+        if not self.samples:
+            return None
+        start = now - hours * 3600
+        before = [s for s in self.samples if s[0] <= start]
+        base = before[-1] if before else self.samples[0]
+        span = now - max(base[0], start)
+        if span < hours * 3600 / 2:
+            return None
+        return max(0.0, (self.samples[-1][1] - base[1]) / (span / 3600))
+
+
+@dataclass
+class Pace:
+    left: float
+    resets_at: float | None
+    burn: dict[int, float | None]  # hours -> %/h
+    zero_at: float | None  # when it reaches 0 at the 6h rate; None: not at this rate (or unknown)
+    flag: str | None  # AHEAD | ON | BEHIND; None: not enough history or no reset time
+
+
+def pace(pool: Pool, now: float, band: float = 0.15) -> Pace | None:
+    if not pool.samples:
+        return None
+    _, used, resets = pool.samples[-1]
+    left = max(0.0, 100 - used)
+    burn = {h: pool.burn(h, now) for h in BURN_HOURS}
+    rate = burn[6]
+    zero_at = now if left <= 0 else (now + left / rate * 3600 if rate else None)
+    flag = None
+    if left <= 0:
+        flag = "AHEAD"
+    elif rate is not None and resets and resets > now:
+        ratio = rate * (resets - now) / 3600 / left  # 1.0: exactly what's left, used by the reset
+        flag = "AHEAD" if ratio > 1 + band else "BEHIND" if ratio < 1 - band else "ON"
+    return Pace(left, resets, burn, zero_at, flag)
+
+
+def settle(pool: Pool, flag: str | None, now: float, after_s: float) -> tuple[str, str] | None:
+    """Track the flag; return (old, new) once a change has held for `after_s`. The first flag settles silently."""
+    if flag is None or flag == pool.flag:
+        pool.candidate = None
+        return None
+    if pool.flag is None:
+        pool.flag = flag
+        return None
+    if pool.candidate != flag:
+        pool.candidate, pool.candidate_since = flag, now
+    if now - pool.candidate_since < after_s:
+        return None
+    old, pool.flag, pool.candidate = pool.flag, flag, None
+    return old, flag
+
+
+def _rate(r: float | None) -> str:
+    return "?" if r is None else f"{r:.1f}"
+
+
+def fmt_pace(label: str, p: Pace, now: float) -> str:
+    burn = "burn " + " · ".join(f"{_rate(p.burn[h])}%/h ({h}h)" for h in BURN_HOURS)
+    if p.left <= 0:
+        zero = "zero now"
+    elif p.zero_at:
+        zero = f"zero ~{fmt_when(p.zero_at, now)}"
+    else:
+        zero = "zero: never at this rate" if p.burn[6] == 0 else "zero: not known yet"
+    reset = f"reset {fmt_when(p.resets_at, now)}" if p.resets_at else "reset time unknown"
+    return f"{label} {round(p.left)}% left, {burn}; {zero} vs {reset}: {p.flag or 'pace not known yet'}"

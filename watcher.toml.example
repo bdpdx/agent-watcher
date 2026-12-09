@@ -57,8 +57,14 @@ agents = ["codex-r", "codex-r1"]
 # `agent-watcher install-statusline <home>`), per-model weeks (Fable) by reading /usage (behavior usage_check):
 # daily below 50% used, then every 6h, 2h (80%), 1h (90%), 30m (95%). One line per agent when it joins, then
 # quiet until a window has report_left_pct[0]% or less left: one post at each mark, and one when it resets.
+# Pace, per weekly pool (a Codex account's homes share one): burn %/h over 1h and 6h, projected zero vs reset, and
+# AHEAD / ON (within pace_band_pct of using exactly what's left by the reset) / BEHIND. Posted when a pool's flag
+# changes and has held pace_settle_s, and every pool once a day at pace_summary_at ("" = off). `usage` replies with it.
 [usage]
 report_left_pct = [25, 15, 10, 5]
+pace_band_pct = 15
+pace_settle_s = 3600
+pace_summary_at = "09:00"
 
 # How a restart relaunches an agent. With start_script set, an agent whose script exists (and is executable) is
 # relaunched as `<script> '<start prompt>'`; the script sets the agent's home and repo. Otherwise the watcher

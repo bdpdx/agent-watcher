@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import datetime as dt
+import hashlib
 import json
 import logging
 import os
@@ -36,7 +37,8 @@ from .discovery import AgentRecord
 from .events import E, Event, Tier
 from .policy import Policy, Verdict
 from .templates import T, clean, describe_action, render
-from .usage import LABELS, AgentUsage, Window, fmt_reset, fmt_window, scrape_interval, summary, update
+from .usage import (AGY_POOL_LABELS, LABELS, PACE_WINDOWS, AgentUsage, Pool, Window, fmt_pace, fmt_reset, fmt_window,
+                    pace, scrape_interval, settle, summary, update)
 
 
 def _model_slug(name: str) -> str:
@@ -221,6 +223,9 @@ class Supervisor:
         self.gm_file_seen: dict[str, str | None] = {}  # project -> gm.json's GM when last read; a change there wins
         self.gm_usage_task: dict[str, asyncio.Task] = {}  # project -> usage post due for a GM that just arrived
         self.saved_usage: dict[str, dict] = {}  # agent -> its last usage readings, restored when it's seen again
+        self.pools: dict[str, Pool] = {}  # pace: weekly windows by pool (a Codex account's is shared by its homes)
+        self.pace_summary_day = ""  # the local date the daily pace summary was last posted
+        self.codex_accounts: dict[str, str] = {}  # Codex home -> a digest of the account it's logged into
         # compaction baseline: per-agent counts in the current cohort cycle (the 12h schedule), logged at its end
         self.cycle_start, self.cycle_end = 0.0, 0.0
         self.cycle_compactions: dict[str, int] = {}
@@ -264,6 +269,14 @@ class Supervisor:
         self.cyber_return = back if isinstance(back, dict) else {}
         usage = raw.get("usage")
         self.saved_usage = usage if isinstance(usage, dict) else {}
+        pace_raw = raw.get("pace") if isinstance(raw.get("pace"), dict) else {}
+        self.pace_summary_day = str(pace_raw.get("summary_day") or "")
+        for key, d in (pace_raw.get("pools") or {}).items():
+            try:
+                self.pools[key] = Pool([list(map(lambda x: x if x is None else float(x), s)) for s in d["samples"]
+                                        if len(s) == 3], d.get("flag"))
+            except (KeyError, TypeError, ValueError):
+                log.warning("dropping unreadable saved pace for %s", key)
 
     def _save_state(self) -> None:
         self.state_path.parent.mkdir(parents=True, exist_ok=True)
@@ -272,6 +285,8 @@ class Supervisor:
                "gm_file_seen": self.gm_file_seen, "peer_watchers": self.peer_watchers,
                "compaction_cycle": {"start": self.cycle_start, "end": self.cycle_end, "counts": self.cycle_compactions},
                "cyber_return": self.cyber_return, "usage": self._usage_to_save(),
+               "pace": {"summary_day": self.pace_summary_day,
+                        "pools": {k: {"samples": p.samples, "flag": p.flag} for k, p in self.pools.items()}},
                "pending": [{k: getattr(p, k) for k in _PENDING_SAVED} for p in self.pending.values() if not p.resolved]}
         tmp = self.state_path.with_suffix(".tmp")
         tmp.write_text(json.dumps(raw, indent=2))
@@ -631,6 +646,9 @@ class Supervisor:
         return {"week"} | ({"fable"} if self.cfg.mode("usage_check") == "live" else set())
 
     def _on_usage(self, st: AgentState, windows: dict) -> None:
+        for pool_key, window in self._pool_keys(st):
+            if (w := windows.get(window)) is not None:
+                self.pools.setdefault(pool_key, Pool()).record(w)
         for key, kind in update(st.usage, windows, self.cfg.usage_report_left_pct):
             w = st.usage.windows[key]
             if kind == "low":
@@ -683,6 +701,85 @@ class Supervisor:
             self._on_usage(st, windows)
         elif self.cfg.mode("usage_check") != "live":
             st.usage.next_scrape = self.now() + 24 * 3600  # dry: one audit line a day
+
+    # ---- pace: burn rate and projection per pool --------------------------------------------------
+
+    def _codex_account(self, home: Path) -> str:
+        """A digest of the account a Codex home is logged into, so homes sharing one share its weekly pool."""
+        key = str(home)
+        if key not in self.codex_accounts:
+            try:
+                acct = json.loads((home / "auth.json").read_text())["tokens"]["account_id"]
+                self.codex_accounts[key] = hashlib.sha256(str(acct).encode()).hexdigest()[:12]
+            except (OSError, ValueError, KeyError, TypeError):
+                return f"home:{key}"  # not cached: read again once it has logged in
+        return self.codex_accounts[key]
+
+    def _pool_keys(self, st: AgentState) -> list[tuple[str, str]]:
+        """(pool, window) for each weekly window of the agent that is paced."""
+        kind = self.cfg.agents[st.name].kind if st.name in self.cfg.agents else kind_from_name(st.name)
+        owner = f"codex:{self._codex_account(st.home)}" if kind == "codex" else st.name
+        return [(f"{owner}:{w}", w) for w in PACE_WINDOWS.get(kind, ())]
+
+    def _pool_members(self) -> dict[str, list[AgentState]]:
+        """Pool -> the managed agents drawing on it."""
+        out: dict[str, list[AgentState]] = {}
+        for st in self.agents.values():
+            if st.status is Status.MANAGED:
+                for key, _ in self._pool_keys(st):
+                    out.setdefault(key, []).append(st)
+        return out
+
+    def _pool_label(self, key: str, members: list[AgentState]) -> str:
+        window = key.rsplit(":", 1)[1]
+        names = "/".join(sorted(st.name for st in members))
+        kind = self.cfg.agents[members[0].name].kind if members[0].name in self.cfg.agents else ""
+        return f"{names} {AGY_POOL_LABELS.get(window, window) if kind == 'agy' else LABELS.get(window, window)}"
+
+    def pace_lines(self, names: list[str] | None = None) -> list[str]:
+        """One line per pool of these agents (default: all): burn, projected zero vs reset, flag."""
+        lines = []
+        for key, members in sorted(self._pool_members().items()):
+            if names is not None and not any(st.name in names for st in members):
+                continue
+            if (pool := self.pools.get(key)) and (p := pace(pool, self.now(), self.cfg.usage_pace_band)):
+                lines.append(fmt_pace(self._pool_label(key, members), p, self.now()))
+        return lines
+
+    def _check_pace(self) -> None:
+        """Each tick: post a pool's flag when it changes (and has held for usage_pace_settle_s), and once a day
+        every pool's line."""
+        now = self.now()
+        members = self._pool_members()
+        for key, sts in members.items():
+            pool = self.pools.get(key)
+            if pool is None or (p := pace(pool, now, self.cfg.usage_pace_band)) is None:
+                continue
+            if changed := settle(pool, p.flag, now, self.cfg.usage_pace_settle_s):
+                text = f"Pace {changed[0]} → {changed[1]}: {fmt_pace(self._pool_label(key, sts), p, now)}."
+                for project in sorted({st.project for st in sts}):
+                    self._post(project, text)
+        for key in [k for k, pool in self.pools.items()
+                    if k not in members and (not pool.samples or pool.samples[-1][0] < now - 8 * 86400)]:
+            del self.pools[key]  # nobody has drawn on it for over a week
+        at = self.cfg.usage_pace_summary_at
+        local = dt.datetime.fromtimestamp(now)
+        if not at or local.strftime("%H:%M") < at or self.pace_summary_day == local.date().isoformat():
+            return
+        self.pace_summary_day = local.date().isoformat()
+        for project in sorted({st.project for sts in members.values() for st in sts}):
+            lines = self.pace_lines(self.in_project(project))
+            if lines:
+                self._post(project, "\n".join(["Usage pace today:"] + [f"• {ln}" for ln in lines]))
+
+    def usage_text(self, project: str, agent: str | None = None) -> str:
+        """The reply to `usage [agent]`: each agent's windows, then its pools' burn, projection and pace."""
+        names = [agent] if agent else self.in_project(project)
+        lines = [summary(n, self.agents[n].usage, self._usage_order(n), self.now()) for n in names]
+        pace_lines = self.pace_lines(names)
+        if pace_lines:
+            lines += ["Pace:"] + [f"• {ln}" for ln in pace_lines]
+        return "\n".join(lines) or "No agents of mine in this project."
 
     # ---- capacity / disconnects --------------------------------------------------------------------
 
@@ -1684,6 +1781,7 @@ class Supervisor:
         """Once a minute: per-project schedules, GM changes, detached grace, the compaction cycle."""
         self._check_compaction_cycle()
         await self._expire_gm_requests()
+        self._check_pace()
         self._save_state()  # with the latest usage readings
         for project in self.channel.projects():
             await self._check_gm_change(project)
@@ -1873,6 +1971,10 @@ class Supervisor:
                 if cmd.agent and self._target(cmd.agent, project, tier) is None:
                     return
                 await self.say(project, self.status_text(project, cmd.agent), reply_to)
+            case "usage":
+                if cmd.agent and self._target(cmd.agent, project, tier) is None:
+                    return
+                await self.say(project, self.usage_text(project, cmd.agent), reply_to)
             case "unknown":
                 await self.say(project, f"Not a command I know. {HELP}", reply_to)
 
@@ -1913,6 +2015,7 @@ class Supervisor:
                              if self.next_cohort_at.get(p) and self.cfg.timing.cohort_restart_scheduled else None}
                          for p in sorted(self.channel.projects())},
             "modes": self.cfg.modes,
+            "pace": self.pace_lines(),
             "agents": {
                 n: {"project": s.project, "status": s.status.value, "home": str(s.home), "session": s.session_id,
                     "bound": self.term.bound(n), "phase": s.phase.value, "idle": s.idle, "paused": s.paused,
@@ -1947,6 +2050,8 @@ class Supervisor:
                 self.paused = val
             self._save_state()
             return {"ok": True}
+        if cmd == "usage" and not arg:
+            return {"ok": True, "pace": self.pace_lines()}
         if cmd == "usage":
             if arg not in self.agents:
                 return {"ok": False, "error": f"unknown agent {arg}"}

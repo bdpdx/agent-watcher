@@ -117,6 +117,27 @@ readings are kept in `state.json`, so a restarted watcher posts every agent's li
 waiting for a status line refresh or an idle `/usage` read (windows that reset meanwhile are dropped). Then it stays quiet until a window has 25% or less left. After that it posts once at each of 25/15/10/5% left, and once when a reported
 window resets.
 
+**Pace.** Each weekly pool also gets a burn rate and a projection: a Claude agent's week, a Codex account's weekly
+(homes logged into the same account, per `auth.json`, share one pool and are reported once, e.g. `codex-r/codex-r1
+weekly`), and agy's Gemini week and Claude/GPT week. From the pool's readings (kept in `state.json`, 7 hours of
+them) the watcher works out its burn in %/h over the last 1 h and 6 h, when it would reach zero at the 6 h rate, and
+a flag against the pace that would use exactly what's left by the reset (at the start of a week, an even 1/7 a day):
+
+- **AHEAD**: reaches zero before the reset (more than `pace_band_pct`, 15%, faster than that pace);
+- **ON**: within ±15% of it;
+- **BEHIND**: would leave part of the plan unused.
+
+A pool's flag is posted only when it changes and the new flag has held for `pace_settle_s` (1 h), so a busy or
+idle hour doesn't flip it back and forth; the first flag after a start is not posted. Every pool's line is posted
+once a day at `pace_summary_at` (09:00 local; `""` turns it off), and `usage [agent]` in the channel (or
+`agent-watcher usage` locally) replies with each agent's windows and its pools' lines, e.g.
+
+```
+codex-r/codex-r1 weekly 53% left, burn 1.2%/h (1h) · 1.2%/h (6h); zero ~Fri Dec 11 11:00 AM vs reset Sat Dec 12 9:00 PM: AHEAD
+```
+
+A burn needs at least half its span of readings (`?` until then), and the flag needs the 6 h burn.
+
 ## What it does
 
 | Behavior (`[modes]`) | Trigger | Action |
@@ -191,7 +212,8 @@ Thread replies count only under the watcher's own posts. Refused and owner-only 
 6. **Notifications.** Owner notifications use macOS notifications, or `notify-send` on a Linux desktop
    (`libnotify-bin`), and always go to `watcher.log`. On a machine with no desktop, set `[notify] command` in
    `watcher.toml` or anything sent only there is seen only in the log.
-7. **Local control.** `agent-watcher status`, `restart <agent>|cohort:<project>`, `usage <agent>` (read `/usage` once idle), `pause [agent]`,
+7. **Local control.** `agent-watcher status`, `restart <agent>|cohort:<project>`, `usage <agent>` (read `/usage` once idle),
+   `usage` (every pool's pace), `pause [agent]`,
    `resume [agent]`. Each finds the daemon through `--config` (default: `$AGENT_WATCHER_CONFIG`, else
    `./watcher.toml`, else the checkout's `watcher.toml`): its `state_dir` holds the socket. Hooks and the status
    line find it the same way. `AGENT_WATCHER_SOCK` overrides it.

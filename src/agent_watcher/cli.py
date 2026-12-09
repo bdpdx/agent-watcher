@@ -5,7 +5,7 @@
   agent-watcher statusline [--then CMD]       (Claude statusLine command: forwards usage limits, prints CMD's line)
   agent-watcher install-statusline HOME [--dry-run]
   agent-watcher install-agy-hooks [--dry-run] (adds the agent-watcher group to ~/.gemini/config/hooks.json)
-  agent-watcher status | restart <agent>|cohort:<project> | pause [agent] | resume [agent] | usage <agent>
+  agent-watcher status | restart <agent>|cohort:<project> | pause [agent] | resume [agent] | usage [agent]
                 [--config watcher.toml]      (finds the daemon's socket in the config's state_dir)
 
 Without --config, the config is $AGENT_WATCHER_CONFIG, else ./watcher.toml, else the checkout's watcher.toml. Hooks
@@ -194,7 +194,8 @@ def main(argv: list[str] | None = None) -> int:
     rs = sub.add_parser("restart", parents=[ctl])
     rs.add_argument("agent")
     sub.add_parser("usage", parents=[ctl],
-                   help="read a Claude agent's /usage now (once it's idle)").add_argument("agent")
+                   help="with an agent: read a Claude agent's /usage now (once it's idle); without: every pool's "
+                        "burn rate, projected zero and pace").add_argument("agent", nargs="?")
     for c in ("pause", "resume"):
         sub.add_parser(c, parents=[ctl]).add_argument("agent", nargs="?")
     args = p.parse_args(argv)
