@@ -242,17 +242,27 @@ class Pool:
         while len(self.samples) > 1 and self.samples[1][0] <= cut:
             self.samples.pop(0)  # keeps the last reading at or before the cut: the value 6h ago
 
+    def used_at(self, t: float) -> float:
+        """Used % at `t`: straight between readings (readings can be hours apart, e.g. an older rollout's last one
+        and the current one), flat after the last."""
+        prev = self.samples[0]
+        for s in self.samples:
+            if s[0] >= t:
+                if s[0] == prev[0]:
+                    return s[1]
+                return prev[1] + (s[1] - prev[1]) * (t - prev[0]) / (s[0] - prev[0])
+            prev = s
+        return prev[1]
+
     def burn(self, hours: float, now: float) -> float | None:
         """%/h over the last `hours`, or None with less than half of that span of readings."""
         if not self.samples:
             return None
-        start = now - hours * 3600
-        before = [s for s in self.samples if s[0] <= start]
-        base = before[-1] if before else self.samples[0]
-        span = now - max(base[0], start)
+        start = max(now - hours * 3600, self.samples[0][0])
+        span = now - start
         if span < hours * 3600 / 2:
             return None
-        return max(0.0, (self.samples[-1][1] - base[1]) / (span / 3600))
+        return max(0.0, (self.samples[-1][1] - self.used_at(start)) / (span / 3600))
 
 
 @dataclass

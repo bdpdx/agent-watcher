@@ -40,6 +40,14 @@ def test_burn_over_one_and_six_hours():
     assert pool.burn(1, now + H) == pytest.approx(0)
 
 
+def test_sparse_readings_spread_their_use_over_the_gap():
+    pool = Pool()
+    pool.record(Window(24, RESET, T0))
+    pool.record(Window(38, RESET, T0 + 5 * H))  # e.g. an older rollout's last reading, then the current one
+    assert pool.burn(1, T0 + 5 * H) == pytest.approx(14 / 5)
+    assert pool.burn(6, T0 + 6 * H) == pytest.approx(14 / 6)
+
+
 def test_burn_needs_half_its_span_of_history():
     pool = Pool()
     now = steady(pool, 10, 1, 2)
