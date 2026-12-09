@@ -73,10 +73,12 @@ def test_agy_start_script_gets_the_prompt_with_dash_i(tmp_path):
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     cfg.start_script = str(bin_dir / "start-{agent}")
-    script = bin_dir / "start-agy"
+    script = bin_dir / "start-gemini-b"  # named after the bot, like every agent's
     script.write_text("#!/bin/bash\n")
     script.chmod(0o755)
-    a = cfg.agent_config("gemini-b", "agy", tmp_path / ".gemini", tmp_path, "unused {prompt}")  # not start-gemini-b
+    (bin_dir / "start-agy").write_text("#!/bin/bash\n")  # an older setup's: not used
+    (bin_dir / "start-agy").chmod(0o755)
+    a = cfg.agent_config("gemini-b", "agy", tmp_path / ".gemini", tmp_path, "unused {prompt}")
     from agent_watcher.templates import launch_command
     assert launch_command(a.launch, "demo") == f"{script} -i 'join project demo'"
     assert a.process_names == ["agy"]

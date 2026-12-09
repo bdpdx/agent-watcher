@@ -178,7 +178,7 @@ Thread replies count only under the watcher's own posts. Refused and owner-only 
    ended: idle, or an error to retry). agy has no prompt-submit or permission hooks; a turn's start, context size and
    compactions (`CHECKPOINT` steps) come from the conversation's
    `antigravity-cli/brain/<id>/.system_generated/logs/transcript.jsonl`. A relaunch passes the join prompt with
-   `-i` (`start-agy -i 'join project …'`). `SessionStart` fires with a conversation's first prompt, not at launch.
+   `-i` (`start-gemini-b -i 'join project …'`, the start script slack-mcp-server writes for the bot). `SessionStart` fires with a conversation's first prompt, not at launch.
 
    **agy's terminal.** Its prompt box is `> <text>` between two rules with the footer (`? for shortcuts …
    accept-edits · Gemini 4 Neon · high`) below; a turn in progress shows a braille spinner line above it. A restart
