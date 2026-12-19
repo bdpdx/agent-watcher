@@ -29,6 +29,7 @@ from typing import Awaitable, Callable
 from .actuator import MODEL_MENU, Actuator, Notifier, Terminal
 from .assess import Assessor
 from .channel import Poster
+from .claude_sessions import ClaudeSessions
 from .codex_daemon import CodexDaemon, behind as daemon_behind
 from .commands import HELP, Command, parse
 from .config import CHANNEL_SUFFIX, ModelRotation, WatcherConfig
@@ -200,6 +201,7 @@ class Supervisor:
         self.assessor = Assessor(cfg.assess)  # tests replace it
         self.quarantined: Callable[[str], Awaitable[str | None]] = quarantined_binary  # tests replace it
         self.codex_daemon = CodexDaemon()  # tests replace it
+        self.claude_sessions = ClaudeSessions()  # tests replace it
         self.daemon_next_check: dict[str, float] = {}  # Codex agent -> when its home's daemon is next checked
         self.daemon_posted: dict[str, str] = {}  # Codex agent -> the daemon problem last reported (each once)
         self.daemon_tasks: dict[str, asyncio.Task] = {}
@@ -1664,6 +1666,8 @@ class Supervisor:
             job = (await self.term.job_name(agent) or "").lstrip("-")
             return job in a.process_names
 
+        # looked up before quitting: a background session keeps running after /quit, which only detaches its terminal
+        background = await self.claude_sessions.background_id(a.config_dir, old_session) if a.kind == "claude" else None
         quit_ok, how = await self.act.quit(agent, behavior, why="restart")
         if not quit_ok:
             await self.say(project, f"{agent}: not restarting; couldn't quit it ({how}).")
@@ -1676,6 +1680,17 @@ class Supervisor:
             if not await self._poll(agent_running, want=False, timeout=t.exit_timeout_s):
                 await self.notifier.notify(f"agent-watcher: {agent}", "Agent did not exit; restart stopped")
                 return False
+        if background:
+            stopped, how = await self.claude_sessions.stop(a.config_dir, background)
+            self.act.audit(agent, behavior, self.cfg.mode(behavior),
+                           "BACKGROUND_STOP" if stopped else "BACKGROUND_STOP_FAILED", background, how)
+            if not stopped:  # a relaunch would run two sessions of this agent
+                await self.say(project, f"{agent}: not relaunched. Its background session {background} may still be "
+                                        f"running; `claude stop {background}` failed ({how}).")
+                await self.notifier.notify(f"agent-watcher: {agent}",
+                                           f"Not relaunched: background session {background} didn't stop")
+                st.phase = Phase.WORKING
+                return None
         st.phase = Phase.LAUNCHING
         if a.kind == "codex":
             await self._codex_daemon_sync(st, project)
