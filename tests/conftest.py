@@ -132,3 +132,11 @@ def no_quarantine(monkeypatch):
     async def clear(command):
         return None
     monkeypatch.setattr("agent_watcher.supervisor.quarantined_binary", clear)
+
+
+@pytest.fixture(autouse=True)
+def no_background_sessions(monkeypatch):
+    """Tests never run this machine's real `claude`; a test can replace sup.claude_sessions."""
+    async def none(self, home, session_id, timeout=30):
+        return None
+    monkeypatch.setattr("agent_watcher.supervisor.ClaudeSessions.background_id", none)
