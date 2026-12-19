@@ -431,6 +431,8 @@ def screen_lines(text: str) -> list[str]:
 
 
 _RULE = re.compile(r"^\s*─{20,}\s*$")
+# Claude Code writes a titled session's name into the rule above its prompt box ("──── Join project x ─")
+_CLAUDE_TOP_RULE = re.compile(r"^\s*(?:─{20,}|─{3,} \S.* ─+)\s*$")
 # The footer can lead with other hints ("← for agents · ? for shortcuts"), and a narrow pane cuts the status line
 # before "Context N% used"
 _CODEX_STATUS = re.compile(r" · Context \d+% used|(?:^|·)\s*\? for shortcuts")
@@ -443,13 +445,14 @@ def composer_draft(text: str, kind: str) -> str | None:
     """The text in the agent's prompt box ("" when empty), or None when the box isn't on screen (a dialog, menu or
     other overlay has replaced it). Wrapped and multi-line drafts come back joined by newlines.
 
-    Claude: "❯ <text>" between two rules, continuation lines indented. Codex: the last "› <text>" with its status
-    line just below (from 0.174, a rule between them); its placeholder text counts as empty.
+    Claude: "❯ <text>" between two rules (the upper one can carry the session's title), continuation lines indented.
+    Codex: the last "› <text>" with its status line just below (from 0.174, a rule between them); its placeholder
+    text counts as empty.
     """
     lines = screen_lines(text)
     if kind == "claude":
         for i in range(len(lines) - 1, 0, -1):
-            if re.match(r"^❯(\s|$)", lines[i]) and _RULE.match(lines[i - 1]):
+            if re.match(r"^❯(\s|$)", lines[i]) and _CLAUDE_TOP_RULE.match(lines[i - 1]):
                 end = next((j for j in range(i + 1, len(lines)) if _RULE.match(lines[j])), None)
                 if end is None:
                     return None

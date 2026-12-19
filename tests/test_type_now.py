@@ -113,6 +113,12 @@ def test_composer_draft_reads_real_screens():
     assert composer_draft(claude.replace("go ahead and merge 686", ""), "claude") == ""
     for hint in ('Try "write a test for app.py"', "Press up to edit queued messages, Enter to send them immediately"):
         assert composer_draft(claude.replace("go ahead and merge 686", hint), "claude") == ""
+    # a session with a title: Claude Code writes it into the upper rule only
+    for dashes in (126, 8):
+        titled = claude.replace(RULE, "─" * dashes + " Join project version-1-0-3 ─", 1)
+        assert composer_draft(titled, "claude") == "go ahead and merge 686"
+        assert composer_draft(titled.replace("go ahead and merge 686", ""), "claude") == ""
+    assert composer_draft("a table ─ with a dash\n❯ quoted text\n" + RULE, "claude") is None
     codex = ("› earlier prompt\n• Working (3h 17m 51s • esc to interrupt)\n  └ Tip: Use /init\n"
              "› Ask Codex to do anything\n\x00\x00GPT-6.1-Sol medium · ~/code/x · Context 45% used · Main\n? for shortcuts")
     assert composer_draft(codex, "codex") == ""
