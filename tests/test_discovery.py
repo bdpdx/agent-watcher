@@ -1,5 +1,6 @@
 import json
 import os
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -212,8 +213,9 @@ def test_start_script_is_used_to_relaunch_when_present(tmp_path):
     script.chmod(0o755)
     a = cfg.agent_config("codex-g", "codex", r.home, r.cwd, r.launch_command())
     assert a.launch == f"{script} {{prompt}}"
-    from agent_watcher.templates import launch_command
-    assert launch_command(a.launch, "demo-project") == f"{script} 'join project demo-project'"
+    from agent_watcher.templates import CODEX_START_PROMPT, launch_command
+    assert shlex.split(launch_command(a.launch, "demo-project", kind=a.kind)) == \
+        [str(script), CODEX_START_PROMPT.format(project="demo-project")]
     b = cfg.agent_config("codex-k", "codex", r.home, r.cwd, r.launch_command())  # no script: rebuilt command
     assert b.launch == r.launch_command()
 

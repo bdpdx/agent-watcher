@@ -1,5 +1,6 @@
 import asyncio
 import json
+import shlex
 
 import pytest
 
@@ -7,7 +8,7 @@ from agent_watcher.actuator import Actuator
 from agent_watcher.events import E, Event, Tier
 from agent_watcher.supervisor import Status, Supervisor
 from agent_watcher.supervisor import quarantined_binary as real_quarantined_binary
-from agent_watcher.templates import T, render
+from agent_watcher.templates import CODEX_START_PROMPT, T, render
 
 from .conftest import P1, P2, FakeChannel, FakeNotifier, FakeTerminal, make_cfg, record
 
@@ -465,7 +466,7 @@ async def test_restart_completes_when_new_session_registers(world):
     await relaunch_registers(w, "codex-a", P1)
     await settle(30)
     lines = w.term.lines("codex-a")
-    assert lines[0] == "/quit" and lines[1].endswith("'join project 2026-10-06-ui-fixes'")
+    assert lines[0] == "/quit" and shlex.split(lines[1])[-1] == CODEX_START_PROMPT.format(project=P1)
     assert "codex-a restarted." in w.chan.texts(P1)
 
 
@@ -583,7 +584,7 @@ async def test_move_between_watched_projects(world):
     await w.sup.handle(msg(f"move codex-g to <#C9|{P2}>"))
     await relaunch_registers(w, "codex-g", P2)
     await settle(30)
-    assert w.term.lines("codex-g")[1].endswith(f"'join project {P2}'")
+    assert shlex.split(w.term.lines("codex-g")[1])[-1] == CODEX_START_PROMPT.format(project=P2)
     assert w.sup.agents["codex-g"].project == P2
     assert any("moving here" in t for t in w.chan.texts(P2)) and "codex-g moved to " + P2 + "." in w.chan.texts(P1)
 
@@ -626,7 +627,10 @@ async def test_cohort_non_host_restarts_local_agents_only(world):
         await relaunch_registers(w, a, P1, after=0.03)
     await settle(40)
     for a in ("claude-a", "codex-a", "codex-g"):
-        assert w.term.lines(a)[0] == "/quit"
+        lines = w.term.lines(a)
+        assert lines[0] == "/quit"
+        expected = f"join project {P1}" if a == "claude-a" else CODEX_START_PROMPT.format(project=P1)
+        assert shlex.split(lines[-1])[-1] == expected
     assert not any("Restarting the GM" in t for t in w.chan.texts())
 
 
