@@ -70,6 +70,12 @@ TEXT: dict[T, str] = {
 
 # Prompts passed on the agent's command line at launch.
 START_PROMPT = "join project {project}"
+CODEX_START_PROMPT = (
+    "Your startup assignment is to join project {project} now. Follow the workspace's project startup "
+    "procedure. Identify yourself with `slack-mcp-server chat whoami`, join the project and register this "
+    "session before asking for further work. Continue from your assigned handoff, and report any actual "
+    "startup blocker."
+)
 RECOVERY_PROMPT = (
     "Your previous session was closed after a safety block. Read your HANDOFF.md and check your clone's "
     "git state; the handoff may be stale. Follow \"Describing Work Plainly\" in the workspace AGENTS.md: "
@@ -167,8 +173,9 @@ def render(t: T, actions: list[str] | None = None) -> str:
     return TEXT[t]
 
 
-def launch_command(launch: str, project: str, recovery: bool = False) -> str:
+def launch_command(launch: str, project: str, recovery: bool = False, *, kind: str | None = None) -> str:
     if not _PROJECT_OK.match(project):
         raise ValueError(f"unsafe project name {project!r}")
-    prompt = (RECOVERY_PROMPT if recovery else START_PROMPT).format(project=project)
+    template = RECOVERY_PROMPT if recovery else CODEX_START_PROMPT if kind == "codex" else START_PROMPT
+    prompt = template.format(project=project)
     return launch.format(prompt=shlex.quote(prompt))

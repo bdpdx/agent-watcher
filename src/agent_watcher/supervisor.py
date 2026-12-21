@@ -1645,8 +1645,8 @@ class Supervisor:
             st.phase = Phase.WORKING
 
     async def _exit_and_launch(self, agent: str, behavior: str, project: str, recovery: bool) -> bool | None:
-        """Quit (see Actuator.quit), pre-launch, relaunch with "join project <project>". Done when the new session
-        registers there. False: relaunched but not back yet; None: not relaunched (already reported)."""
+        """Quit (see Actuator.quit), pre-launch, relaunch with the client's project startup prompt. Done when the
+        new session registers there. False: relaunched but not back yet; None: not relaunched (already reported)."""
         st, t, a = self.agents[agent], self.cfg.timing, self.cfg.agents[agent]
         if (binary := await self.quarantined(a.kind)) is not None:  # before quitting: the running agent stays up
             self.act.audit(agent, behavior, self.cfg.mode(behavior), "QUARANTINED", binary, "relaunch skipped")

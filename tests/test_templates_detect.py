@@ -1,5 +1,6 @@
 import datetime as dt
 import json
+import shlex
 
 import pytest
 
@@ -32,6 +33,42 @@ def test_templates_reject_params_and_bad_project():
     with pytest.raises(ValueError):
         launch_command("claude {prompt}", "x; rm -rf ~")
     assert launch_command("claude {prompt}", "2026-10-06-ui-fixes") == "claude 'join project 2026-10-06-ui-fixes'"
+
+
+def test_codex_normal_launch_assigns_project_startup_as_one_shell_argument():
+    command = launch_command("custom-client --initial {prompt}", "test-project", kind="codex")
+    assert shlex.split(command) == ["custom-client", "--initial", (
+        "Your startup assignment is to join project test-project now. Follow the workspace's project startup "
+        "procedure. Identify yourself with `slack-mcp-server chat whoami`, join the project and register this "
+        "session before asking for further work. Continue from your assigned handoff, and report any actual "
+        "startup blocker."
+    )]
+
+
+@pytest.mark.parametrize("kind", [None, "claude", "agy"])
+def test_other_normal_launch_prompts_are_unchanged(kind):
+    assert launch_command("codex-wrapper {prompt}", "test-project", kind=kind) == \
+        "codex-wrapper 'join project test-project'"
+
+
+@pytest.mark.parametrize("kind", [None, "claude", "codex", "agy"])
+def test_recovery_prompt_takes_precedence_and_is_unchanged(kind):
+    command = launch_command("custom-client {prompt}", "test-project", True, kind=kind)
+    assert shlex.split(command) == ["custom-client", (
+        "Your previous session was closed after a safety block. Read your HANDOFF.md and check your clone's "
+        "git state; the handoff may be stale. Follow \"Describing Work Plainly\" in the workspace AGENTS.md: "
+        "describe the work in plain product terms, without internal jargon. Tell the GM "
+        "you were restarted after a cyber block and may be out of sync, and follow its direction. Then "
+        "join project test-project."
+    )]
+
+
+@pytest.mark.parametrize("kind", ["claude", "codex", "agy"])
+@pytest.mark.parametrize("recovery", [False, True])
+@pytest.mark.parametrize("project", ["", "test project", "test; echo stopped", "$(echo stopped)"])
+def test_every_launch_prompt_rejects_unsafe_project_names(kind, recovery, project):
+    with pytest.raises(ValueError, match="unsafe project name"):
+        launch_command("custom-client {prompt}", project, recovery, kind=kind)
 
 
 def test_stop_failure_classification():

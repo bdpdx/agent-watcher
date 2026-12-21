@@ -32,6 +32,13 @@ The watcher follows a **1:1:1 rule: one agent home ↔ one bot ↔ one project**
 - Relaunch commands are rebuilt from the running process. `agents.toml` is optional per-agent overrides
   (`launch`, `pre_launch`, `worktree_roots`).
 
+Normal Codex restarts, moves and cohort restarts pass an explicit project startup assignment: follow the
+workspace's startup procedure now, identify yourself with `slack-mcp-server chat whoami`, join and register the
+new session before asking for further work, then continue from the assigned handoff or report an actual startup
+blocker. The configured agent kind selects this prompt for rebuilt commands, start scripts and custom `launch`
+overrides. Claude and agy still receive `join project <project>`; recovery relaunches keep their recovery prompt.
+A restart completes only when a new session registers in the destination project.
+
 ## Local mode (no Slack)
 
 `[local] manage = ["codex"]` manages every running agent of those kinds even when it hasn't joined a watched
@@ -145,7 +152,7 @@ A burn needs at least half its span of readings (`?` until then), and the flag n
 | `approvals_block` | Claude `PermissionDenied` hook; Codex auto-review denial (guardian rollout) | Policy lists first: own-clone git (except `git push`; git in project-state always goes to the GM) and `auto_approve` → authorize now; `refuse` / `owner_only` → owner decides; everything else → posted for the GM. On approve, it submits right away (mid-turn if needed; a draft in the prompt box is set aside and restored) "You are authorized to perform … If the action still needs to be performed retry it." |
 | `approvals_dialog` | Claude `PermissionRequest` (a real dialog); agy's permission prompt on screen | Same decision; presses Allow or Deny, only when the dialog is visibly on screen |
 | `capacity` | `StopFailure` (overload, 5xx, disconnect, plan limit); Codex rollout errors; Codex capacity errors on screen | Posts it, waits (30s, backing off, or until the limit resets), switches the Codex model if `[codex_capacity]` is set, types `continue`. A Claude plan limit (session, weekly, per-model) is posted once with its reset time (from the error, else the status line); Claude continues by itself then, so `continue` is typed only if it is still idle `claude_limit_grace_s` later |
-| `restart` | `restart <agent>` or `move <agent> <project>` from the GM/owner | `/stop` (Codex, background terminals) and `/quit` (Claude: "Exit and stop tasks"; a session in the background is then ended with `claude stop`, since `/quit` only detaches its terminal) → pre-launch commands → relaunch through the start script with "join project <project>"; done when the new session registers there. Skipped (and reported) while the agent's binary is quarantined after an update, since macOS would hold the relaunch on a desktop dialog: clear the flag after updates, once the signature checks out (e.g. in the job that runs `brew upgrade`) |
+| `restart` | `restart <agent>` or `move <agent> <project>` from the GM/owner | `/stop` (Codex, background terminals) and `/quit` (Claude: "Exit and stop tasks"; a session in the background is then ended with `claude stop`, since `/quit` only detaches its terminal) → pre-launch commands → relaunch with the client's project startup prompt (above); done when the new session registers there. Skipped (and reported) while the agent's binary is quarantined after an update, since macOS would hold the relaunch on a desktop dialog: clear the flag after updates, once the signature checks out (e.g. in the job that runs `brew upgrade`) |
 | `cohort_restart` | every 12h (GM-host watcher only), `restart cohort`, `cohort ready` | GM-host types the cohort sync request into the GM's terminal; on `cohort ready` every watcher restarts its agents; the GM restarts last |
 | `gm_assess` | The GM's own `PermissionDenied` / `PermissionRequest` (not refused or owner-only by policy) | The second opinion rules: "Looks project-related" approves it (authorization typed, or Allow pressed) and posts the decision; anything else, or no answer, posts it as owner-only for the owner to `approve` or `deny`. It closes when the same action is asked again, or after `gm_request_expiry_s` (15 min) without a decision |
 | `daemon_update` | Each Codex restart, after the quit; every `daemon_check_s` | Updates a Codex home's background daemon that is behind the CLI (`codex app-server daemon update --from-cli -y`) before the relaunch; between restarts only posts that it is behind |

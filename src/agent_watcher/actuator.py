@@ -337,7 +337,8 @@ class Actuator:
             await asyncio.sleep(0.5)
 
     async def shell_launch(self, agent: str, behavior: str, project: str, recovery: bool = False) -> bool:
-        cmd = launch_command(self.cfg.agents[agent].launch, project, recovery)
+        a = self.cfg.agents[agent]
+        cmd = launch_command(a.launch, project, recovery, kind=a.kind)
         return await self._do(agent, behavior, "LAUNCH_RECOVERY" if recovery else "LAUNCH", cmd, "",
                               lambda: self._send_line(agent, cmd))
 
