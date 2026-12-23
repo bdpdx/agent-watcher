@@ -23,7 +23,8 @@ The watcher follows a **1:1:1 rule: one agent home ↔ one bot ↔ one project**
   tmux wins when both are set, since a tmux server started from iTerm2 passes that tab's id to every pane.
 - An agent is **managed exactly while its current session is registered in a watched project**, per its
   Slack listener's state (`<home>/slack-agent-chat/state.json`), i.e. after `chat project join`. Before
-  that, nothing is reported. If the registration disappears but the same session keeps running (agents stop
+  that, ordinary session activity is not reported. Explicit project startup requests are checked separately.
+  If the registration disappears but the same session keeps running (agents stop
   their Slack watcher before a cohort restart), the agent is **detached**: reports stop, but it can still be
   restarted or moved, for up to `detached_grace_s`.
 - Scans run on tmux pane and iTerm2 tab changes, on hook events from unknown sessions, on listener state
@@ -38,6 +39,18 @@ new session before asking for further work, then continue from the assigned hand
 blocker. The configured agent kind selects this prompt for rebuilt commands, start scripts and custom `launch`
 overrides. Claude and agy still receive `join project <project>`; recovery relaunches keep their recovery prompt.
 A restart completes only when a new session registers in the destination project.
+
+For fresh/manual starts, an exact `join project <project>` or `start project <project>` launch argument or
+explicit user request in the current session transcript establishes a startup expectation. This works with
+Claude, Codex and agy. The watcher verifies the home's Slack bot with `chat whoami`, then checks the current
+session's registration for that bot and destination. If startup is incomplete after `online_timeout_s`, the
+watcher reports the missing or inconsistent registration once, mentioning a recognized blocker signal when
+available. Ordinary sessions without explicit startup intent are unaffected. Successful startup outcomes are
+retained across watcher restarts so deliberate disconnects are not mistaken for failed startup. The watcher
+reports startup failures without typing into the session or changing approvals. Old transcript requests first
+seen after the startup timeout are treated as historical unless the watcher already recorded an expectation.
+This prevents old deliberately disconnected sessions from producing a new warning at watcher installation; a
+watcher that was offline throughout the startup interval may therefore miss that historical request.
 
 ## Local mode (no Slack)
 

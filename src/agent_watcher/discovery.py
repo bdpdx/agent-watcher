@@ -26,6 +26,7 @@ from typing import Callable
 
 from .detect import rollout_meta
 from .tmux import pane_ref
+from .startup import StartupLog, launch_project
 
 Runner = Callable[[list[str]], str]
 
@@ -185,6 +186,11 @@ class AgentRecord:
     argv: list[str]
     session_id: str | None = None
     regs: list[Registration] = field(default_factory=list)
+    expected_project: str | None = None
+    startup_blocker: str | None = None
+    startup_agent: str | None = None
+    startup_requested_at: float | None = None
+    process_started_at: float | None = None
 
     def launch_command(self) -> str:
         """A shell command that relaunches this agent the same way; `{prompt}` marks the prompt."""
@@ -227,6 +233,10 @@ class Discovery:
         self.hook_sessions: dict[Path, str] = {}  # Claude or agy home -> session id from its latest hook
         self._rollout_meta: dict[Path, dict] = {}
         self._user_rollouts: dict[Path, set[Path]] = {}  # sessions root -> main-thread rollouts seen there
+        self._startup_logs: dict[Path, StartupLog] = {}
+        self._startup_identities: dict[tuple[Path, str, str], str] = {}
+        self._last_sessions: dict[tuple[Path, str], tuple[int, str | None]] = {}
+        self._stale_startup_sessions: dict[tuple[Path, str], str] = {}
 
     # ---- processes ----------------------------------------------------------------------------
 
@@ -251,7 +261,14 @@ class Discovery:
         if one_shot(kind, info.argv):
             return None  # e.g. the watcher's own `claude -p` second opinion, which inherits its tmux pane
         home = Path(env.get(HOME_VARS.get(kind, "")) or DEFAULT_HOMES[kind]).expanduser()
-        return AgentRecord(kind, home, pid, term_id, info.cwd, info.argv)
+        record = AgentRecord(kind, home, pid, term_id, info.cwd, info.argv)
+        if launch_project(record.argv):
+            try:
+                started = self.run(["ps", "-p", str(pid), "-o", "lstart="]).strip()
+                record.process_started_at = dt.datetime.strptime(started, "%a %b %d %H:%M:%S %Y").timestamp()
+            except ValueError:
+                pass
+        return record
 
     # ---- sessions -----------------------------------------------------------------------------
 
@@ -349,8 +366,67 @@ class Discovery:
         for rec in records.values():
             rec.session_id = {"claude": self.claude_session, "codex": self.codex_session,
                               "agy": self.agy_session}[rec.kind](rec.home, rec.cwd)
+            rec.expected_project = launch_project(rec.argv)
+            key = (rec.home, rec.term_id)
+            previous = self._last_sessions.get(key)
+            if (rec.expected_project and not _resumes_session(rec) and previous and previous[0] != rec.pid
+                    and previous[1] == rec.session_id and rec.session_id):
+                self._stale_startup_sessions[key] = rec.session_id
+            if key in self._stale_startup_sessions:
+                if rec.session_id == self._stale_startup_sessions[key]:
+                    rec.session_id = None  # previous process's session cannot satisfy this explicit launch
+                elif rec.session_id:
+                    del self._stale_startup_sessions[key]
+            self._last_sessions[key] = rec.pid, rec.session_id
             rec.regs = self.registrations(rec.home, rec.session_id)
+            if rec.session_id:
+                self._startup_log(rec)
         return list(records.values())
+
+    def startup_identity(self, home: Path, session: str, workspace: str) -> str | None:
+        if not workspace:
+            return None
+        key = (home, session, workspace)
+        if key not in self._startup_identities:
+            env_file = home / "slack-mcp-server.env"
+            if not env_file.is_file():
+                return None
+            try:
+                identity = json.loads(self.run(["slack-mcp-server", "chat", "--env-file", str(env_file), "whoami"]))
+            except (TypeError, ValueError):
+                return None
+            if (isinstance(identity, dict) and isinstance(identity.get("agent"), str)
+                    and identity.get("home") == str(home) and identity.get("workspace_id") == workspace):
+                self._startup_identities[key] = identity["agent"]
+        return self._startup_identities.get(key)
+
+    def _startup_log(self, rec: AgentRecord) -> None:
+        if rec.kind == "claude":
+            path = transcript_dir(rec.home, rec.cwd) / f"{rec.session_id}.jsonl"
+        elif rec.kind == "agy":
+            path = agy_transcript(rec.home, rec.session_id)
+        else:
+            path = next((p for p, meta in self._rollout_meta.items()
+                         if (meta.get("id") or meta.get("session_id")) == rec.session_id
+                         and p in self._user_rollouts.get(rec.home / "sessions", set())), None)
+            if path is None:
+                return
+        state = self._startup_logs.setdefault(path, StartupLog())
+        state.read(path, rec.kind)
+        if (rec.expected_project and rec.process_started_at and state.started_at
+                and state.started_at < rec.process_started_at - 2 and not _resumes_session(rec)):
+            # On a cold watcher start, a new launch may initially resolve to an old transcript.
+            rec.session_id, rec.regs = None, []
+            return
+        rec.startup_requested_at = state.requested_at
+        rec.expected_project = state.project or rec.expected_project
+        rec.startup_blocker = state.blocker
+
+
+def _resumes_session(rec: AgentRecord) -> bool:
+    flags = {"claude": {"--resume", "-r", "--continue", "-c"}, "codex": {"resume"},
+             "agy": {"--resume", "-r", "--conversation"}}[rec.kind]
+    return any(arg.split("=", 1)[0] in flags for arg in rec.argv[1:])
 
 
 def _started(stamp: str | None, fallback: float) -> float:
