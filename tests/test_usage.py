@@ -10,6 +10,7 @@ from agent_watcher.actuator import Actuator
 from agent_watcher.detect import from_codex_main_line
 from agent_watcher.events import E, Event
 from agent_watcher.supervisor import Supervisor
+from agent_watcher.templates import T
 from agent_watcher.usage import (AgentUsage, Window, claude_rate_limits, fmt_reset, parse_usage_screen,
                                  scrape_interval, update)
 
@@ -17,6 +18,7 @@ from .conftest import FakeChannel, FakeNotifier, FakeTerminal, make_cfg, record
 from .test_supervisor import settle
 
 SCREEN = (Path(__file__).parent / "claude_usage_screen.txt").read_text()  # captured from Claude Code 2.1.303
+STUCK_SCREEN = (Path(__file__).parent / "claude_usage_screen_tall.txt").read_text()  # from Claude Code 2.1.358
 # The bottom of a /usage screen taller than the terminal, as Claude Code 2.1.303 shows it: the tab header and the
 # limits have scrolled away, and the prompt box (with a queued message) stays below.
 TALL_SCREEN_BOTTOM = """  Loops                                      every  runs  tokens  per run last run
@@ -179,6 +181,76 @@ async def test_usage_reader_closes_a_screen_taller_than_the_terminal(tmp_path):
     cfg, sup, _ = make_sup(tmp_path, tui, ("claude-a",))
     await sup.act.claude_usage("claude-a", "usage_check")
     assert not tui.open and tui.sent["claude-a"] == ["/usage", "\r", "\x1b"]
+
+
+async def test_usage_reader_closes_a_tall_screen_that_says_esc_to_close(tmp_path):
+    """Claude 2.1.358, captured 2026-12-25: header scrolled off, no prompt box, and a new footer. It stayed open."""
+    tui = FakeClaudeTUI(screen=STUCK_SCREEN)
+    cfg, sup, _ = make_sup(tmp_path, tui, ("claude-a",))
+    windows = await sup.act.claude_usage("claude-a", "usage_check")
+    assert {k: v.left_pct for k, v in windows.items()} == {"week": 76, "fable": 100}
+    assert not tui.open and tui.sent["claude-a"] == ["/usage", "\r", "\x1b"]
+
+
+def test_parse_promotion_heading_and_comma_reset():
+    now = dt.datetime(2026, 12, 25, 12, 0).astimezone()
+    w = parse_usage_screen(STUCK_SCREEN, now)
+    assert w["week"].resets_at == w["fable"].resets_at == now.replace(day=26, hour=3).timestamp()
+
+
+async def test_usage_reader_waits_for_the_refresh(tmp_path):
+    """The screen opens on saved numbers, without the per-model week, while it says "Refreshing usage…"."""
+    class Refreshing(FakeClaudeTUI):
+        reads = 0
+
+        async def screen_text(self, agent):
+            if self.open:
+                self.reads += 1
+                if self.reads < 4:
+                    return STUCK_SCREEN.replace("  Current week (Fable)", "  Refreshing usage…")
+            return await super().screen_text(agent)
+
+    tui = Refreshing(screen=STUCK_SCREEN)
+    cfg, sup, _ = make_sup(tmp_path, tui, ("claude-a",))
+    assert set(await sup.act.claude_usage("claude-a", "usage_check")) == {"week", "fable"}
+
+
+async def test_tick_closes_a_usage_screen_left_open(tmp_path):
+    tui = FakeClaudeTUI(screen=STUCK_SCREEN)
+    cfg, sup, _ = make_sup(tmp_path, tui, ("claude-a",))
+    st = sup.agents["claude-a"]
+    st.usage.next_scrape = sup.now() + 24 * 3600  # no read is due
+    tui.open = True
+    await sup.tick()
+    await settle(20)
+    assert tui.open and "claude-a" not in tui.sent  # just opened: the owner may be reading it
+    st.usage_open_since -= cfg.timing.usage_screen_left_s
+    await sup.tick()
+    await settle(20)
+    assert not tui.open and tui.sent["claude-a"] == ["\x1b"]
+    assert "USAGE_CLOSED" in (cfg.state_dir / "audit.log").read_text()
+    await sup.tick()
+    await settle(20)
+    assert st.usage_open_since == 0 and tui.sent["claude-a"] == ["\x1b"]
+
+
+async def test_usage_screen_text_in_the_transcript_is_not_a_screen_left_open(tmp_path):
+    """An agent that printed a captured /usage screen gets no Esc: it could interrupt a turn or deny a dialog."""
+    tui = FakeClaudeTUI(transcript=SCREEN + STUCK_SCREEN)
+    cfg, sup, _ = make_sup(tmp_path, tui, ("claude-a",))
+    assert not await sup.act.usage_screen_left_open("claude-a")
+
+
+async def test_quit_and_type_close_a_usage_screen_first(tmp_path):
+    tui = FakeClaudeTUI(screen=STUCK_SCREEN)
+    cfg, sup, _ = make_sup(tmp_path, tui, ("claude-a",))
+    tui.open = True
+    assert (await sup.act.quit("claude-a", "restart"))[0]
+    assert tui.sent["claude-a"][:2] == ["\x1b", "/quit"]
+    tui.sent.clear()
+    tui.open, tui.buf = True, ""
+    assert await sup.act.type("claude-a", "capacity", T.CONTINUE)
+    assert tui.sent["claude-a"][:2] == ["\x1b", "continue"]
 
 
 async def test_usage_reader_sends_one_esc_when_usage_text_stays_above_the_prompt(tmp_path):

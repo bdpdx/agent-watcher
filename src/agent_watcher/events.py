@@ -17,6 +17,8 @@ class E(str, Enum):
     SESSION_REFUSAL = "session_refusal"  # the whole session refuses; it cannot continue
     BLOCKED = "blocked"  # an auto reviewer denied an action; the agent keeps going
     DIALOG = "dialog"  # a real permission dialog is waiting in the terminal
+    TOOL_USE = "tool_use"  # the agent called a tool (Claude transcript)
+    AUTO_DENIED = "auto_denied"  # Claude Code itself denied a request nobody answered; data.tool_name, tool_input
     SESSION_START = "session_start"
     SESSION_END = "session_end"
     COMPACTION = "compaction"  # the agent's context was compacted; data.count since session start

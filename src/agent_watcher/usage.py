@@ -100,9 +100,9 @@ def parse_agy_usage(text: str, now: float | None = None) -> dict[str, Window]:
 
 # ---- the /usage screen (Claude) ---------------------------------------------------------------------
 
-_SECTION = re.compile(r"^\s*Current (session|week) ?(?:\((.+?)\))?\s*$")
+_SECTION = re.compile(r"^\s*Current (session|week) ?(?:\((.+?)\))?\s*(?:·.*)?$")  # "… · Up to 2x" in a promotion
 _USED = re.compile(r"(\d{1,3})% used")
-_RESETS = re.compile(r"^\s*Resets (?:(\w{3}) (\d{1,2}) at )?(\d{1,2})(?::(\d{2}))?\s*([ap]m)", re.I)
+_RESETS = re.compile(r"^\s*Resets (?:(\w{3}) (\d{1,2})(?: at|,) )?(\d{1,2})(?::(\d{2}))?\s*([ap]m)", re.I)
 _MONTHS = {m: i for i, m in enumerate(("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov",
                                        "dec"), 1)}
 

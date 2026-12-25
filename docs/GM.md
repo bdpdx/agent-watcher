@@ -43,6 +43,11 @@ still restart or move it. Watchers say `Now watching <agent>` and `No longer wat
   %/h over 1 h and 6 h, when it reaches zero at the 6 h rate vs. its reset, and the flag: AHEAD (runs out before the
   reset), ON (within ±15% of using exactly what's left by then), BEHIND (would leave part of the plan unused).
   Post `usage` (or `usage <agent>`) for the current lines at any time.
+- **Stuck agents**: `<agent> is stuck: a screen has covered its prompt box for 10 min …`, with the end of its screen.
+  A menu or pop-up is in the way, so nothing can be typed to the agent, and the watcher won't guess at a key. Read the
+  screen, then post `dismiss <agent>` if Esc is a safe answer to it (Esc cancels, or declines a question), or
+  `restart <agent>` otherwise or if that didn't help. The agent can't sync before that restart. The watcher posts
+  `<agent> is no longer stuck.` once it clears. If you are the one stuck, it goes to the owner.
 - **Restart progress**, a hello line when a watcher comes online (`agent-watcher-a online: watching …`),
   and `cohort done: …` reports.
 
@@ -66,6 +71,18 @@ and a draft left there is set aside and put back unsent. If the prompt box isn't
 is idle. On deny, nothing is typed and the block stands. For a permission dialog, it presses Allow or Deny in the
 terminal.
 
+**Denying a Claude agent's permission dialog.** Give the reason in the same reply: `deny <reason>`. Claude Code tells
+the agent that the user rejected the command and that it must stop and wait for the user, so the watcher then types
+who denied it, your reason, that the owner has not told it to stop, and to carry on with its other work without that
+command. The thread says whether that was typed. It isn't when the agent's prompt box holds a draft or is covered: then
+the agent is probably waiting, and needs the owner or a restart. The same message goes out when a rule refuses the
+request and when Claude Code denies it by itself (its `rm` safety dialogs, after 2 minutes without an answer).
+If the agent has called no tool 5 minutes later and is idle, the thread says `<agent> stalled after denial`. Post
+`restart <agent>` if it has work to do; the watcher doesn't restart it by itself.
+
+**Long commands** are cut short in the request, and then posted whole in its thread, in numbered parts. Read to the
+last part before deciding.
+
 What to approve: work that's germane to the project. All systems the cohort works on are disposable
 development infrastructure with test data only. Destructive operations on the ServiceNow dev instances
 (wipes, credential resets, reinstalls) are normal project work. Git in another agent's clone is appropriate
@@ -82,12 +99,13 @@ Unanswered items notify the owner after 15 minutes.
 
 | Command | Effect |
 |---|---|
-| `restart <agent>` | Exit the agent and relaunch it with a project startup prompt. Codex gets an explicit assignment to follow the workspace startup procedure, identify itself, join and register before asking for further work, and continue from its assigned handoff or report an actual blocker. Other clients get "join project <project>". Post this only after the agent has synced and reported `SYNCED:`. |
+| `restart <agent>` | Exit the agent and relaunch it with a project startup prompt. Codex gets an explicit assignment to follow the workspace startup procedure, identify itself, join and register before asking for further work, and continue from its assigned handoff or report an actual blocker. Other clients get "join project <project>". Post this only after the agent has synced and reported `SYNCED:` (an agent reported stuck can't, so restart it without). |
 | `move <agent> <project>` | Like `restart`, but relaunches the agent into another project with that client's startup prompt. That project must have its own `#<project>__agent-watcher` with this watcher in it, and the agent's bot must already be invited to the new project's channels. Coordinate with that project's GM first. |
 | `restart cohort` | Start a cohort restart. If the owner posts it, the GM's watcher types "Tell the cohort to … sync, cleanup, and prepare for restart" into your terminal. If you post it, coordinate the sync yourself. |
 | `cohort ready` | After every agent has reported `SYNCED:`. Each watcher restarts its machine's agents and posts `cohort done: …`. The watcher hosting you restarts you last, after the other watchers report. |
 | `grant <agent> authorization for <task>` | Type an authorization for `<task>` into the agent before it gets blocked, e.g. `grant codex-g1 authorization for the dev100001 Wipe Data run`. The watcher submits it right away (the agent reads it at its next tool call or when its turn ends): "<you>, the project's GM, has authorized this task for you: <task>. This covers only that task…". Name the task specifically; it applies to the agent's current session only. You can't grant yourself. |
 | `continue <agent>` | Type `continue` into the agent's terminal. |
+| `dismiss <agent>` | Press Esc once on a screen covering a Claude agent's prompt box, and say whether the box came back. Nothing is pressed if the box is showing, a turn is running, or a permission dialog is up (decide that with `approve` / `deny`). |
 | `pause <agent>` / `resume <agent>` | Stop or resume watcher actions for one agent. `pause all` / `resume all` pauses or resumes one watcher entirely. |
 | `gm <agent>` | `<agent>` is now the project's GM. Post it when you become GM (`gm <your name>`), or when you hand over (`gm <successor>`); the owner can post it too. Each watcher confirms with `The GM is now <agent>.` and invites that agent to this channel. |
 | `status` / `status <agent>` | Each watcher replies with its agents' state, context use, compaction count, and pending items. |

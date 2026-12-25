@@ -37,7 +37,7 @@ from .detect import CODEX_RECONNECT_FAILED, CODEX_RECONNECTING, codex_screen_cap
 from .discovery import AgentRecord
 from .events import E, Event, Tier
 from .policy import Policy, Verdict
-from .templates import T, clean, describe_action, render
+from .templates import T, clean, denial_text, describe_action, full_command, in_parts, render, slack_code
 from .usage import (AGY_POOL_LABELS, LABELS, PACE_WINDOWS, AgentUsage, Pool, Window, fmt_pace, fmt_reset, fmt_window,
                     pace, scrape_interval, settle, summary, update)
 
@@ -111,7 +111,11 @@ class AgentState:
     usage: AgentUsage = field(default_factory=AgentUsage)
     usage_since: float = 0  # when its usage join line became due (attach or new session)
     usage_posted: float = 0  # when its usage was last posted in full (join line, online line, or for the GM)
-    usage_task: asyncio.Task | None = None  # a /usage read in progress
+    usage_task: asyncio.Task | None = None  # a /usage read in progress, or its screen being closed
+    last_tool: float = 0  # when it last called a tool (Claude)
+    blocked_since: float = 0  # when an unknown screen was first seen covering its prompt box (0: none is)
+    blocked_notified: bool = False  # the owner was told about it
+    usage_open_since: float = 0  # when its /usage screen was first seen left open (0: it isn't)
     said: deque = field(default_factory=lambda: deque(maxlen=50))  # (when, text) of its latest messages (Codex)
 
     def busy(self) -> bool:
@@ -135,6 +139,8 @@ class Pending:
     thread_ts: str | None = None
     resolved: str = ""  # "", "approved", "denied", "closed"
     reminder: asyncio.Task | None = None
+    pressed: bool = False  # the watcher pressed Allow or Deny in the dialog
+    full: str = ""  # the whole command, when desc cuts it short; posted in the request's thread
 
 
 _PENDING_SAVED = ("id", "agent", "project", "kind", "desc", "rule", "owner_only", "created", "session", "thread_ts")
@@ -564,6 +570,8 @@ class Supervisor:
                 st.said.append((ev.ts, ev.data.get("text") or ""))
             elif ev.kind in (E.IDLE, E.WORKING, E.SESSION_START, E.SESSION_END):
                 await self._on_activity(st, ev)
+            elif ev.kind is E.TOOL_USE:
+                st.last_tool = max(st.last_tool, ev.ts)
             elif ev.kind is E.COMPACTION:
                 self._on_compaction(st, ev)
             elif ev.kind is E.CONTEXT and ev.data.get("baseline"):
@@ -587,6 +595,8 @@ class Supervisor:
                         self._spawn(self._on_permission(st, ev, "block"), f"blocked:{st.name}")
                     case E.DIALOG:
                         self._spawn(self._on_permission(st, ev, "dialog"), f"dialog:{st.name}")
+                    case E.AUTO_DENIED:
+                        self._spawn(self._on_auto_denied(st, ev), f"auto-denied:{st.name}")
                     case E.CONTEXT:
                         self._on_context(st, ev)
                     case E.USAGE:
@@ -703,6 +713,59 @@ class Supervisor:
             self._on_usage(st, windows)
         elif self.cfg.mode("usage_check") != "live":
             st.usage.next_scrape = self.now() + 24 * 3600  # dry: one audit line a day
+
+    async def _check_usage_screen(self, st: AgentState) -> None:
+        """Close a /usage screen left open on an agent, whoever opened it: a close that failed, a watcher that stopped
+        mid-read, or the owner. Whether the agent is idle doesn't matter, since Esc then only closes the screen."""
+        if self.cfg.agents[st.name].kind != "claude" or self.cfg.mode("usage_check") != "live" or st.busy() \
+                or not self.active(st.name) or (st.usage_task and not st.usage_task.done()):
+            return
+        try:
+            left_open = await self.act.usage_screen_left_open(st.name)
+        except RuntimeError:  # the pane closed or went into copy mode
+            return
+        if not left_open:
+            st.usage_open_since = 0
+        elif not st.usage_open_since:
+            st.usage_open_since = self.now()
+        elif self.now() - st.usage_open_since >= self.cfg.timing.usage_screen_left_s:
+            st.usage_task = self._spawn(self.act.close_left_usage_screen(st.name, "usage_check"),
+                                        f"usage-close:{st.name}")
+
+    async def _check_blocked_screen(self, st: AgentState) -> None:
+        """Tell the GM and the owner, once each time, when something the watcher doesn't know how to close covers a Claude
+        agent's prompt box. No key is pressed until someone asks (`dismiss` or `restart`): on an unknown screen Esc
+        could interrupt a turn or deny a request."""
+        if st.busy() or not self.active(st.name):
+            return
+        limit = self.cfg.timing.blocked_screen_notify_s
+        asking = any(p.agent == st.name and p.kind == "dialog" and not p.resolved and self.now() - p.created < limit
+                     for p in self.pending.values())  # recent only: Claude denies an unanswered dialog by itself
+        try:
+            blocked = not asking and await self.act.screen_blocked(st.name)
+            tail = await self.act.screen_tail(st.name) if blocked else ""
+        except RuntimeError:  # the pane closed or went into copy mode
+            return
+        if not blocked:
+            if st.blocked_notified and not asking:
+                self._post(st.project, f"{st.name} is no longer stuck.")
+            st.blocked_since, st.blocked_notified = 0, False
+        elif not st.blocked_since:
+            st.blocked_since = self.now()
+        elif not st.blocked_notified and self.now() - st.blocked_since >= limit:
+            st.blocked_notified = True
+            shot = await self.act.save_screen(st.name, "a screen is covering the prompt box")
+            log.warning("%s: a screen is covering its prompt box (screen: %s)", st.name, shot or "not saved")
+            mins = round((self.now() - st.blocked_since) / 60)
+            is_gm = st.name == self.gm(st.project)  # it can't read this, so it's the owner's to clear
+            shown = tail.replace("`", "'").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")  # no mentions
+            self._post(st.project, (f"<@{self.cfg.owner_slack_id}>: the GM, {st.name}," if is_gm else st.name)
+                       + f" is stuck: a screen has covered its prompt box for {mins} min, so nothing can be typed to "
+                         f"it. Post `dismiss {st.name}` to press Esc on it once, or `restart {st.name}` to relaunch it "
+                         f"(it can't sync first). The end of its screen:\n```\n{shown}\n```")
+            self._spawn(self.notifier.notify(
+                f"agent-watcher: {st.name}", f"Stuck: a screen has covered its prompt box for {mins} min "
+                f"(saved: {shot or 'no'})"), "notify")
 
     # ---- pace: burn rate and projection per pool --------------------------------------------------
 
@@ -906,7 +969,7 @@ class Supervisor:
             return
         p = Pending(self._new_id(), st.name, st.project, kind, desc, pr.rule,
                     owner_only=pr.verdict in (Verdict.OWNER, Verdict.REFUSE), created=self.now(),
-                    session=st.session_id)
+                    session=st.session_id, full=full_command(tool_name, tool_input) or "")
         self.act.audit(st.name, f"approvals_{kind}", self.cfg.mode(f"approvals_{kind}"), f"POLICY_{pr.verdict.value}",
                        desc, pr.rule)
         if pr.verdict is Verdict.APPROVE:  # not posted: the audit line above is the record
@@ -935,7 +998,9 @@ class Supervisor:
         if opinion is not None:
             self._spawn(self._late_opinion(p, opinion), f"assess-late:{p.id}")
         if pr.verdict is Verdict.REFUSE and kind == "dialog":
-            await self._execute(p, approve=False)
+            done = await self._execute(p, approve=False)
+            told = await self._after_denial(p, "rule", pr.rule, "only the owner can override this rule")
+            await self.say(p.project, f"Refused by rule; {done}{told}.", p.thread_ts)
         if pr.verdict is Verdict.GM:
             p.reminder = self._spawn(self._remind(p), f"remind:{p.id}")
         elif pr.verdict is Verdict.OWNER:
@@ -945,7 +1010,8 @@ class Supervisor:
         """The GM's own request: the second opinion rules. "Looks project-related" approves it; anything else (or
         no answer) leaves it to the owner, in the channel."""
         p = Pending(self._new_id(), st.name, st.project, kind, desc, "gm_own", owner_only=True, created=self.now(),
-                    session=st.session_id)
+                    session=st.session_id,
+                    full=full_command(ev.data.get("tool_name", ""), ev.data.get("tool_input") or {}) or "")
         for old in [q for q in self.pending.values() if q.rule == "gm_own" and q.agent == st.name
                     and q.desc == desc and not q.resolved]:  # asked again: this request is the live one
             await self._close_gm_request(old, f"superseded by {self._qualified(p.id)}, the same action asked again")
@@ -1015,10 +1081,18 @@ class Supervisor:
         else:
             tail = " Reply `approve` or `deny` in this thread."
             if p.kind == "dialog" and p.agent in self.cfg.agents and self.cfg.agents[p.agent].kind == "claude":
-                tail += " Urgent: Claude Code denies an unanswered dialog by itself after about 2 minutes."
+                tail += " Urgent: Claude Code denies an unanswered `rm` safety dialog by itself after 2 minutes."
+        parts = in_parts(p.full) if p.full else []
+        if parts:
+            tail += f" The command is cut short above: all of it is in this thread, in {len(parts)} " \
+                    f"part{'s' if len(parts) > 1 else ''}. Read it to the end before deciding."
         ts = await self.say(p.project, head + tail)
         if ts:
             p.thread_ts = ts
+            for i, part in enumerate(parts, 1):
+                if not await self.say(p.project, f"Command, part {i} of {len(parts)}:\n{slack_code(part)}", ts):
+                    await self.say(p.project, f"Part {i} of {len(parts)} couldn't be posted, so the command shown here "
+                                              "is incomplete.", ts)
         return ts
 
     async def _remind(self, p: Pending) -> None:
@@ -1053,6 +1127,8 @@ class Supervisor:
             return
         done = await self._execute(p, approve)
         what = done if approve or p.kind == "dialog" else "the block stands"
+        if not approve and p.kind == "dialog":
+            what += await self._after_denial(p, "owner" if tier is Tier.OWNER else "other", sender, note)
         if self.cfg.mode(f"approvals_{p.kind}") != "live":
             what += f" ({self.cfg.mode(f'approvals_{p.kind}')} mode: nothing typed)"
         await self.say(p.project, f"{'Approved' if approve else 'Denied'} by {sender}; {what}.", p.thread_ts)
@@ -1077,8 +1153,57 @@ class Supervisor:
             self.act.audit(p.agent, "approvals_dialog", self.cfg.mode("approvals_dialog"), "SKIP", p.desc,
                            "dialog not visible on screen")
             return "the dialog was no longer on screen (already answered?)"
-        await self.act.press(p.agent, "approvals_dialog", "allow" if approve else "deny", p.id)
+        p.pressed = await self.act.press(p.agent, "approvals_dialog", "allow" if approve else "deny", p.id)
         return "pressed " + ("Allow" if approve else "Deny") + " in the terminal"
+
+    async def _after_denial(self, p: Pending, how: str, who: str = "", reason: str = "") -> str:
+        """After a Claude agent's dialog ended without approval: tell it what happened and to carry on (denied in the
+        dialog, Claude Code tells it to stop and wait for the user), and watch that it does. For the thread."""
+        st = self.agents.get(p.agent)
+        if st is None or self.cfg.agents[p.agent].kind != "claude" or not (p.pressed or how == "timeout"):
+            return ""
+        t0 = self.now()
+        problem = await self.act.tell_denied(p.agent, "approvals_dialog", denial_text(p.id, how, who, reason), p.id)
+        if self.cfg.mode("approvals_dialog") != "live":
+            return ""
+        self._spawn(self._watch_denied(st, p, t0), f"denied:{p.id}")
+        return f"; {problem}, so it was not told to carry on" if problem else "; told it to carry on with other work"
+
+    async def _watch_denied(self, st: AgentState, p: Pending, since: float) -> None:
+        """Report the agent, once, if it hasn't called a tool `denial_stall_s` after a denial and is idle. Talk alone
+        ("I'm still waiting for you") isn't activity. It is never restarted from here."""
+        limit = self.cfg.timing.denial_stall_s
+        while await self._same_session(p.agent, p.session) and self.agents.get(p.agent) is st and not st.busy():
+            if st.last_tool > since:
+                return
+            if self.now() - since >= limit:
+                try:
+                    idle = await self.act.screen_idle(p.agent)
+                except RuntimeError:
+                    idle = False
+                if idle:
+                    self.act.audit(p.agent, "approvals_dialog", self.cfg.mode("approvals_dialog"), "STALLED", p.desc, p.id)
+                    await self.say(p.project, f"{p.agent} stalled after denial: it is idle and has called no tool for "
+                                              f"{round((self.now() - since) / 60)} min since {p.id} was denied. If it "
+                                              f"has work to do, post `restart {p.agent}`.", p.thread_ts)
+                    return
+            await asyncio.sleep(min(5.0, limit / 4))
+
+    async def _on_auto_denied(self, st: AgentState, ev: Event) -> None:
+        """Claude Code denied a request by itself, its dialog unanswered: close it, and tell the agent."""
+        asked = describe_action(ev.data["tool_name"], ev.data["tool_input"]) if ev.data.get("tool_name") else None
+        p = next((q for q in self.pending.values() if q.agent == st.name and q.kind == "dialog" and not q.resolved
+                  and q.session == st.session_id and asked in (None, q.desc)), None)
+        if p is None or not self.active(st.name):
+            return
+        p.resolved = "denied by Claude Code, unanswered"
+        if p.reminder:
+            p.reminder.cancel()
+        self._save_state()
+        self.act.audit(p.agent, "approvals_dialog", self.cfg.mode("approvals_dialog"), "AUTO_DENIED", p.desc, p.id)
+        told = await self._after_denial(p, "timeout")
+        await self.say(p.project, f"Closed: nobody answered in time, so Claude Code denied it by itself{told}.",
+                       p.thread_ts)
 
     async def _grant(self, st: AgentState, actions: list[str], sender: str) -> str:
         """Type a GM or owner grant into the agent: now if its prompt box allows, else once it is idle."""
@@ -1629,7 +1754,8 @@ class Supervisor:
             await self.say(src, f"({mode}) would {verb}.")
             return
         try:
-            await self._wait_idle(agent, self.cfg.timing.idle_wait_max_s)
+            if not (st.blocked_notified and await self.act.screen_blocked(agent)):  # stuck: it won't become idle
+                await self._wait_idle(agent, self.cfg.timing.idle_wait_max_s)
             await self.say(src, f"{'Moving' if moving else 'Restarting'} {agent}"
                                 f"{f' to {project}' if moving else ''} ({why}).")
             if moving:
@@ -1668,7 +1794,7 @@ class Supervisor:
 
         # looked up before quitting: a background session keeps running after /quit, which only detaches its terminal
         background = await self.claude_sessions.background_id(a.config_dir, old_session) if a.kind == "claude" else None
-        quit_ok, how = await self.act.quit(agent, behavior, why="restart")
+        quit_ok, how = await self.act.quit(agent, behavior, why="restart", stuck=st.blocked_notified)
         if not quit_ok:
             await self.say(project, f"{agent}: not restarting; couldn't quit it ({how}).")
             await self.notifier.notify(f"agent-watcher: {agent}", f"Restart stopped: couldn't quit ({how})")
@@ -1813,6 +1939,8 @@ class Supervisor:
         for st in list(self.agents.values()):
             if not st.usage.introduced:  # from the tick, so readings from every source have arrived
                 self._usage_intro(st, force=self.now() - st.usage_since > self.cfg.usage_intro_wait_s)
+            await self._check_usage_screen(st)
+            await self._check_blocked_screen(st)
             if self._usage_due(st):
                 st.usage_task = self._spawn(self._read_usage(st), f"usage:{st.name}")
             if self._daemon_check_due(st):
@@ -1963,9 +2091,21 @@ class Supervisor:
                 await self.say(project, f"Granted to {st.name}: {msg}.", reply_to)
             case "continue":
                 st = self._target(cmd.agent, project, tier)
-                if st:
+                if st and await self.act.screen_blocked(st.name):  # the text and Enter could pick something on it
+                    await self.say(project, f"Nothing sent: a screen is covering {st.name}'s prompt box. Post "
+                                            f"`dismiss {st.name}` or `restart {st.name}`.", reply_to)
+                elif st:
                     await self.act.type(st.name, "capacity", T.CONTINUE, why=f"requested by {sender}")
                     await self.say(project, f"Sent `continue` to {st.name}.", reply_to)
+            case "dismiss":
+                st = self._target(cmd.agent, project, tier)
+                if st is None:
+                    return
+                if st.busy() or not self.active(st.name):
+                    how = "it is being restarted" if st.busy() else "it is paused"
+                else:
+                    how = await self.act.dismiss(st.name, "restart", why=f"requested by {sender}")
+                await self.say(project, f"{st.name}: {how}.", reply_to)
             case "pause" | "resume":
                 val = cmd.verb == "pause"
                 if cmd.agent == "all":
