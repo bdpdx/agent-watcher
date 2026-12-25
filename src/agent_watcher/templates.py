@@ -1,9 +1,10 @@
 """The closed set of strings agent-watcher may type into a terminal.
 
-Nothing typed into an agent's terminal comes from the judge LLM or from Slack.
-Every keystroke is one of these templates; the only interpolated values are the
-project name (from config) and action descriptions built by `describe_action`
-from the hook payload of the blocked action itself.
+Nothing typed into an agent's terminal comes from the judge LLM. Every keystroke is one of
+these templates; the only interpolated values are the project name (from config), action
+descriptions built by `describe_action` from the hook payload of the blocked action itself,
+and two short texts from the owner's or GM's own channel commands, cleaned and capped: the
+task of a `grant` and the reason of a `deny`.
 """
 
 from __future__ import annotations
@@ -11,6 +12,7 @@ from __future__ import annotations
 import json
 import re
 import shlex
+import sys
 from enum import Enum
 
 
@@ -18,6 +20,7 @@ class T(str, Enum):
     AUTH = "AUTH"
     GRANT = "GRANT"
     CONTINUE = "CONTINUE"
+    DENIED = "DENIED"
     SYNC_COHORT = "SYNC_COHORT"
     SYNC_CAREFUL = "SYNC_CAREFUL"
     EXIT = "EXIT"
@@ -36,6 +39,10 @@ TEXT: dict[T, str] = {
     T.GRANT: ("{actions} This covers only that task. Check it still applies before acting, and ask the GM if "
               "anything about it is unclear."),
     T.CONTINUE: "continue",
+    T.DENIED: (  # Claude: a denial in the dialog tells it to stop and wait for the user; see denial_text
+        "[agent-watcher] {what} Reason: {reason}. Don't run that command or a variant of it again. Carry on with your "
+        "other work. If you need that step, ask {ask} in Slack."
+    ),
     T.SYNC_COHORT: "Tell the cohort to finish work in progress, then sync, cleanup, and prepare for restart.",
     T.SYNC_CAREFUL: (
         "Your session hit a safety block and needs a restart. Sync and cleanup, prepare for restart, "
@@ -138,7 +145,7 @@ def command_of(tool_input: dict) -> str | None:
     return None
 
 
-def describe_action(tool_name: str, tool_input: dict) -> str:
+def describe_action(tool_name: str, tool_input: dict, limit: int = MAX_ACTION_CHARS) -> str:
     """A short, specific description of the action, naming its risky details.
 
     Auto reviewers only honor an authorization that names the action and its
@@ -146,18 +153,70 @@ def describe_action(tool_name: str, tool_input: dict) -> str:
     """
     cmd = command_of(tool_input)
     if cmd:
-        return f"the command `{clean(without_acks(one_line(cmd)))}`"
+        return f"the command `{clean(without_acks(one_line(cmd)), limit)}`"
     for key in ("file_path", "path", "notebook_path"):
         if isinstance(tool_input.get(key), str):
-            return f"the {clean(tool_name, 60)} on `{clean(tool_input[key])}`"
+            return f"the {clean(tool_name, 60)} on `{clean(tool_input[key], limit)}`"
     if tool_name == "write_stdin" and isinstance(tool_input.get("chars"), str):  # Codex: input to a running command
         where = f" (session {tool_input['session_id']})" if tool_input.get("session_id") is not None else ""
-        return f"typing `{clean(tool_input['chars'])}` into its running terminal command{where}"
+        return f"typing `{clean(tool_input['chars'], limit)}` into its running terminal command{where}"
     if isinstance(tool_input.get("url"), str):
-        return f"the {clean(tool_name, 60)} of `{clean(tool_input['url'])}`"
+        return f"the {clean(tool_name, 60)} of `{clean(tool_input['url'], limit)}`"
     args = tool_input.get("arguments", tool_input)
     name = tool_input.get("tool_name") or tool_name
-    return f"the {clean(str(name), 80)} call with `{clean(json.dumps(args, sort_keys=True))}`"
+    return f"the {clean(str(name), 80)} call with `{clean(json.dumps(args, sort_keys=True), limit)}`"
+
+
+def whole_action(tool_name: str, tool_input: dict) -> str:
+    """The action for the second opinion, which can approve it: never cut, and a command exactly as it would run
+    (its line breaks, backticks and `chat ack` steps included)."""
+    cmd = command_of(tool_input)
+    return f"the command:\n{cmd}" if cmd else describe_action(tool_name, tool_input, sys.maxsize)
+
+
+MAX_REASON_CHARS = 300
+
+
+def denial_text(request: str, how: str, who: str = "", reason: str = "") -> str:
+    """What a Claude agent is told after its request ended without approval. how: "owner" or "other" (`who` denied
+    it), "rule" (`who` is the watcher's rule) or "timeout" (Claude Code denied it, unanswered). Only an owner's denial
+    may be put to the owner; the quoted reason can't be mistaken for the watcher's own words."""
+    not_owner = "This was not the owner, and the owner has not told you to stop."
+    who = clean(who, 80)
+    what, ask = {
+        "owner": (f"The owner denied request {request}. That covers only this request; it isn't a stop to your other "
+                  "work.", "the owner"),
+        "other": (f"{who} denied request {request}. {not_owner}", who),
+        "rule": (f"A watcher rule ({who}) refused request {request}. {not_owner}", "the owner"),
+        "timeout": (f"Nobody answered request {request} in time, so Claude Code denied it by itself. {not_owner}",
+                    "the GM"),
+    }[how]
+    reason = clean(reason, MAX_REASON_CHARS).lstrip("-–—:,. ").rstrip(". ").replace('"', "'")
+    return TEXT[T.DENIED].format(what=what, reason=f'"{reason}"' if reason else "none given", ask=ask)
+
+
+def full_command(tool_name: str, tool_input: dict) -> str | None:
+    """The whole command, line breaks and all, when describe_action has to cut it short; else None."""
+    cmd = command_of(tool_input)
+    if cmd is None or len(clean(without_acks(one_line(cmd)), len(cmd) * 3 + 10)) <= MAX_ACTION_CHARS:
+        return None
+    return cmd
+
+
+def in_parts(text: str, size: int = 3000) -> list[str]:
+    """`text` split into parts of at most `size`, at line breaks where there is one in a part's second half."""
+    parts = []
+    while len(text) > size:
+        cut = text.rfind("\n", size // 2, size) + 1 or size
+        parts.append(text[:cut])
+        text = text[cut:]
+    return parts + [text]
+
+
+def slack_code(text: str) -> str:
+    """`text` as a Slack code block that shows it as is: nothing in it can end the block or mention anyone."""
+    text = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("```", "`\u200b`\u200b`")
+    return f"```\n{text}\n```"
 
 
 def render(t: T, actions: list[str] | None = None) -> str:
@@ -168,6 +227,8 @@ def render(t: T, actions: list[str] | None = None) -> str:
         if len(joined) > MAX_ACTIONS_CHARS:
             joined = joined[: MAX_ACTIONS_CHARS - 1] + "…"
         return TEXT[t].format(actions=joined)
+    if t is T.DENIED:
+        raise ValueError("DENIED is built by denial_text")
     if actions:
         raise ValueError(f"{t.value} takes no parameters")
     return TEXT[t]

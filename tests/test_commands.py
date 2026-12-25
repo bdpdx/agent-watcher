@@ -30,6 +30,7 @@ def test_misc_commands():
     assert parse("status").agent is None
     assert parse("status codex-g").agent == "codex-g"
     assert parse("continue codex-a1").verb == "continue"
+    assert (parse("dismiss claude-c").verb, parse("dismiss claude-c").agent) == ("dismiss", "claude-c")
 
 
 def test_chatter_is_not_a_command():

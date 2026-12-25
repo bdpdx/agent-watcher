@@ -26,8 +26,10 @@ UP, DOWN, ESC, ENTER, BACKSPACE = "\x1b[A", "\x1b[B", "\x1b", "\r", "\x7f"
 CTRL_E, CLAUDE_STASH = "\x05", "\x13"  # end of line; Claude's prompt stash (ctrl+s), restored after the next submit
 # Claude's /usage screen is open while its tab header shows, or its "Esc to cancel" footer just below its own last
 # lines (permission dialogs say "Esc to cancel" too). It can be taller than the terminal, so the header may have
-# scrolled away; the prompt box stays visible below it.
-_USAGE_OPEN = re.compile(r"^\s*Settings\s+Status\s+Config\s+Usage|"
+# scrolled away; the prompt box stays visible below it. From about 2.1.356 the screen replaces the prompt box and ends
+# with "←/→ to switch · … · esc to close" (which a narrow pane wraps).
+_USAGE_FOOTER = re.compile(r"^\s*←/→\s+to\s+switch\b(?:(?!\n\s*\n)[\s\S]){0,200}\besc\s+to\s+close\s*\Z", re.M)
+_USAGE_OPEN = re.compile(_USAGE_FOOTER.pattern + r"|^\s*Settings\s+Status\s+Config\s+Usage|"
                          r"(Usage credits|d to day · w to week|% used)[^\n]*\n([^\n]*\n){0,4}\s*Esc to cancel\s*$", re.M)
 # A Claude turn in progress: "esc to interrupt", or the spinner line, e.g. "✢ Roosting… (20m 52s · ↓ 32.1k tokens)"
 _CLAUDE_WORKING = re.compile(r"esc to interrupt|^\s*\S\s+\S+…\s+\((\d+h\s*)?(\d+m\s*)?\d+s\b", re.I | re.M)
@@ -177,7 +179,11 @@ class Actuator:
     async def type(self, agent: str, behavior: str, t: T, actions: list[str] | None = None, why: str = "") -> bool:
         """Type a template and submit it. Returns True if actually sent."""
         text = render(t, actions)
-        return await self._do(agent, behavior, t.value, text, why, lambda: self._send_line(agent, text))
+
+        async def go():
+            await self._clear_usage_screen(agent)  # it would take the text as its own keys ("f" starts a fix)
+            await self._send_line(agent, text)
+        return await self._do(agent, behavior, t.value, text, why, go)
 
     async def type_now(self, agent: str, behavior: str, t: T, actions: list[str] | None = None,
                        why: str = "") -> bool:
@@ -272,11 +278,12 @@ class Actuator:
         plain = "\n".join(screen_lines(text))
         return not _working(kind).search(plain)
 
-    async def quit(self, agent: str, behavior: str, why: str = "") -> tuple[bool, str]:
+    async def quit(self, agent: str, behavior: str, why: str = "", stuck: bool = False) -> tuple[bool, str]:
         """Quit the agent from an empty prompt box: Codex Esc (if a turn is running), `/stop` (if background
         terminals run), then `/quit`; agy Esc (if a turn is running), then `/quit` (it stops its background tasks);
         Claude `/quit`, then Enter on "Exit and stop tasks" if its background-work menu appears. (False, why)
-        with nothing typed when the prompt box isn't showing or holds a draft."""
+        with nothing typed when the prompt box isn't showing or holds a draft. `stuck`: this agent was reported stuck
+        behind a screen, so press Esc on it first, and Ctrl-C twice if that doesn't bring the prompt box back."""
         mode = self.cfg.mode(behavior)
         if mode != "live" or not self.term.bound(agent):
             self.audit(agent, behavior, mode if self.term.bound(agent) else "dry", "QUIT", "/quit", why)
@@ -284,11 +291,20 @@ class Actuator:
         kind = self.cfg.agents[agent].kind
         async with self.locks[agent]:
             await self._wait_owner_quiet(agent)
+            esc = ""
+            if stuck and await self.screen_blocked(agent):
+                esc = "Esc, "
+                if not await self._esc_to_prompt(agent):
+                    await self._ctrl_c_twice(agent)
+                    self.audit(agent, behavior, mode, "QUIT", "Esc, Ctrl-C twice", why)
+                    return True, "Esc, Ctrl-C twice"
             ok, how = await self._quit(agent, kind)
+            how = esc + how if ok else how
         self.audit(agent, behavior, mode, "QUIT" if ok else "QUIT_FAILED", how, why)
         return ok, how
 
     async def _quit(self, agent: str, kind: str) -> tuple[bool, str]:
+        await self._clear_usage_screen(agent)
         text = await self.term.screen_text(agent)
         draft = composer_draft(text, kind)
         if draft is None:
@@ -324,12 +340,42 @@ class Actuator:
         return await self._do(agent, behavior, f"KEY_{key.upper()}", repr(seq), why,
                               lambda: self.term.send_raw(agent, seq))
 
+    async def tell_denied(self, agent: str, behavior: str, text: str, why: str = "") -> str:
+        """Type `text` (templates.denial_text) after a denial. "" once submitted; else why nothing was typed. Only
+        into an empty prompt box with the dialog gone; a turn may be running (a queued Slack message starts one)."""
+        mode = self.cfg.mode(behavior)
+        if mode != "live" or not self.term.bound(agent):
+            await self._do(agent, behavior, T.DENIED.value, text, why, lambda: self._send_line(agent, text))
+            return "" if mode != "live" else "no terminal bound"
+        kind = self.cfg.agents[agent].kind
+        dialog = re.compile(self.cfg.keys[kind].dialog_regex)
+        async with self.locks[agent]:
+            await self._wait_owner_quiet(agent)
+            deadline = self.now() + self.cfg.timing.menu_timeout_s
+            try:
+                while True:
+                    screen = await self.term.screen_text(agent)
+                    draft = composer_draft(screen, kind)
+                    problem = "a permission dialog is still open" if dialog.search("\n".join(screen_lines(screen))) \
+                        else "its prompt box is covered" if draft is None \
+                        else "its prompt box isn't empty" if draft else ""
+                    if not problem or self.now() >= deadline:
+                        break
+                    await asyncio.sleep(self.cfg.timing.menu_step_s)
+                if not problem:
+                    await self._send_line(agent, text)
+            except RuntimeError as e:  # the pane closed or went into copy mode
+                problem = str(e)
+        self.audit(agent, behavior, mode, T.DENIED.value + ("_SKIPPED" if problem else ""), problem or text, why)
+        return problem
+
     async def interrupt(self, agent: str, behavior: str, why: str = "") -> bool:
-        async def go():
-            await self.term.send_raw(agent, "\x03")
-            await asyncio.sleep(0.5)
-            await self.term.send_raw(agent, "\x03")
-        return await self._do(agent, behavior, "KEY_INTERRUPT", "ctrl-c x2", why, go)
+        return await self._do(agent, behavior, "KEY_INTERRUPT", "ctrl-c x2", why, lambda: self._ctrl_c_twice(agent))
+
+    async def _ctrl_c_twice(self, agent: str) -> None:
+        await self.term.send_raw(agent, "\x03")
+        await asyncio.sleep(0.5)
+        await self.term.send_raw(agent, "\x03")
 
     async def shell_pre_launch(self, agent: str, behavior: str) -> None:
         for cmd in self.cfg.agents[agent].pre_launch:
@@ -422,6 +468,7 @@ class Actuator:
         return windows if ok else None
 
     async def _usage_screen(self, agent: str) -> tuple[bool, str, dict[str, Window]]:
+        await self._clear_usage_screen(agent)
         text = await self.term.screen_text(agent)
         draft = composer_draft(text, "claude")
         if draft is None:
@@ -440,6 +487,9 @@ class Actuator:
         # the limits load; "Current session" isn't always there (the screen can open on a cost summary instead)
         text = await self._screen_shows(agent, r"^\s*Current (?:session|week)\b.*\n.*% used",
                                          timeout=3 * self.cfg.timing.menu_timeout_s)
+        if text:  # it opens on saved numbers, without every section, while it fetches the current ones
+            text = await self._screen_shows(agent, r"^\s*Refreshing usage…", want=False,
+                                            timeout=2 * self.cfg.timing.menu_timeout_s) or text
         windows = parse_usage_screen(text) if text else {}
         shot = "" if windows else await self.save_screen(agent, "no plan usage on the usage screen")
         if not await self._close_usage_screen(agent):
@@ -448,6 +498,78 @@ class Actuator:
         if not windows:
             return False, f"no plan usage on the usage screen (screen: {shot or 'not saved'})", {}
         return True, ", ".join(f"{k} {w.left_pct}% left" for k, w in windows.items()), windows
+
+    async def usage_screen_left_open(self, agent: str) -> bool:
+        """Claude's /usage screen has replaced the prompt box. Only its footer, last on the screen, counts here: the
+        tab header can also be text in the transcript, and Esc would then interrupt a turn or answer a dialog."""
+        if self.cfg.agents[agent].kind != "claude" or not self.term.bound(agent):
+            return False
+        text = "\n".join(screen_lines(await self.term.screen_text(agent)))
+        return bool(_USAGE_FOOTER.search(text) and re.search("usage", text, re.I))
+
+    async def screen_blocked(self, agent: str) -> bool:
+        """Claude is running, but its prompt box is off the screen with no turn in progress and no permission dialog
+        showing: some menu, pop-up or other screen is in the way, and nothing can be typed to the agent."""
+        a = self.cfg.agents[agent]
+        if a.kind != "claude" or not self.term.bound(agent):
+            return False
+        text = await self.term.screen_text(agent)
+        plain = "\n".join(screen_lines(text))
+        if not plain.strip() or composer_draft(text, a.kind) is not None or _working(a.kind).search(plain) \
+                or re.search(self.cfg.keys[a.kind].dialog_regex, plain):
+            return False
+        return (await self.term.job_name(agent) or "").lstrip("-") in a.process_names  # not back at a shell
+
+    async def screen_tail(self, agent: str, lines: int = 8) -> str:
+        """The last lines with text on the agent's screen, for a report."""
+        text = [ln for ln in screen_lines(await self.term.screen_text(agent)) if ln.strip()]
+        return "\n".join(ln[:160] for ln in text[-lines:])
+
+    async def _esc_to_prompt(self, agent: str) -> bool:
+        """One Esc; True once the prompt box is back."""
+        await self.term.send_raw(agent, ESC)
+        deadline = self.now() + self.cfg.timing.menu_timeout_s
+        while composer_draft(await self.term.screen_text(agent), self.cfg.agents[agent].kind) is None:
+            if self.now() >= deadline:
+                return False
+            await asyncio.sleep(self.cfg.timing.menu_step_s)
+        return True
+
+    async def dismiss(self, agent: str, behavior: str, why: str = "") -> str:
+        """Press Esc once on whatever covers the agent's prompt box, because someone asked. What happened."""
+        mode = self.cfg.mode(behavior)
+        if mode != "live":
+            self.audit(agent, behavior, mode, "DISMISS", "Esc", why)
+            return f"{mode} mode: nothing pressed"
+        async with self.locks[agent]:
+            await self._wait_owner_quiet(agent)
+            try:
+                if not await self.screen_blocked(agent):  # looked at again: at the prompt or mid-turn Esc does harm
+                    return "nothing is covering its prompt box (or a turn or permission dialog is showing); " \
+                           "nothing pressed"
+                back = await self._esc_to_prompt(agent)
+            except RuntimeError as e:
+                return f"couldn't reach its terminal ({e})"
+        self.audit(agent, behavior, mode, "DISMISS" if back else "DISMISS_FAILED", "Esc", why)
+        return "pressed Esc; its prompt box is back" if back else \
+            f"pressed Esc, but its prompt box is still covered; `restart {agent}` relaunches it"
+
+    async def _clear_usage_screen(self, agent: str) -> bool:
+        """Close a /usage screen left open, if there is one. True if one was closed."""
+        return await self.usage_screen_left_open(agent) and await self._close_usage_screen(agent)
+
+    async def close_left_usage_screen(self, agent: str, behavior: str) -> bool:
+        """Close a /usage screen that has been left open: nothing can be typed to the agent while it shows."""
+        if self.cfg.mode(behavior) != "live":
+            return False
+        async with self.locks[agent]:
+            await self._wait_owner_quiet(agent)
+            if not await self.usage_screen_left_open(agent):
+                return False
+            closed = await self._close_usage_screen(agent)
+        self.audit(agent, behavior, "live", "USAGE_CLOSED" if closed else "USAGE_CLOSE_FAILED",
+                   "the /usage screen was left open")
+        return closed
 
     async def _close_usage_screen(self, agent: str) -> bool:
         """Esc until the /usage screen is gone; each Esc only while it shows (at the prompt, Esc Esc rewinds)."""

@@ -1,0 +1,39 @@
+                          (1h TTL, last activity 25s ago)
+
+  Current week (all models) · Up to 2x
+  ████████████                                 ┃     24% used
+  Resets Dec 26, 3am (America/Los_Angeles) · day 7 of 7
+  Up to 2x usage until Jan 3, 4pm PT · Terms apply: clau.de/2x-terms
+
+  Current week (Fable)
+                                               ┃     0% used
+  Resets Dec 26, 3am (America/Los_Angeles)
+
+  What's contributing to your usage?
+  Approximate · sessions on this computer only
+
+  Last 24h · shares overlap
+
+  90%  Start fresh when you switch tasks · run /clear
+  87%  Review sessions active over many hours · whole sessions with requests in 8
+       or more separate hours
+  18%  Trim ~/code/demo-project/docs/AGENT_SETUP.md · 718 tokens
+       per request
+
+  Skills                  % of usage
+  /slack-agent-chat               3%
+  /superpowers:receiving-code…    2%
+
+  Plugins                 % of usage
+  superpowers                     2%
+
+  MCP servers             % of usage
+  slack                           4%
+
+  Usage credits
+  You're out of usage credits · /usage-credits to buy more
+
+  Fast mode draws from usage credits, even if your plan has usage left.
+
+  ←/→ to switch · f to fix 1 of 3 · d to show day · w to show week · esc to close
+

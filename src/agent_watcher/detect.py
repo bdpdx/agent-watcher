@@ -391,6 +391,27 @@ def claude_compaction(obj: dict[str, Any]) -> dict[str, Any] | None:
     return {"pre": meta.get("preTokens"), "post": meta.get("postTokens"), "trigger": meta.get("trigger")}
 
 
+def claude_tool_calls(obj: dict[str, Any]) -> dict[str, tuple[str, dict]]:
+    """The tool calls in a Claude transcript line: {tool_use id: (name, input)}."""
+    if obj.get("type") != "assistant" or obj.get("isSidechain"):
+        return {}
+    content = (obj.get("message") or {}).get("content")
+    return {b.get("id", ""): (b.get("name", ""), b.get("input") or {})
+            for b in (content if isinstance(content, list) else []) if isinstance(b, dict) and b.get("type") == "tool_use"}
+
+
+def claude_auto_denial(obj: dict[str, Any]) -> str | None:
+    """The tool_use id of a call Claude Code's own safety check denied: about 2 minutes after its dialog went
+    unanswered, or at once with no dialog. A denial in the dialog has toolDenialKind "user-rejected", and one by a
+    hook reasonType "hook" (2.1.358)."""
+    if obj.get("type") != "user" or obj.get("isSidechain") or not obj.get("toolDenialKind") \
+            or (obj.get("permissionDecision") or {}).get("reasonType") != "safetyCheck":
+        return None
+    content = (obj.get("message") or {}).get("content")
+    return next((b.get("tool_use_id", "") for b in (content if isinstance(content, list) else [])
+                 if isinstance(b, dict) and b.get("type") == "tool_result"), None)
+
+
 def claude_context_tokens(obj: dict[str, Any]) -> int | None:
     """Context size after a main-thread assistant message: all input tokens of that request."""
     if obj.get("type") != "assistant" or obj.get("isSidechain") or obj.get("isApiErrorMessage"):

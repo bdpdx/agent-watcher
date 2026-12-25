@@ -20,6 +20,7 @@ import asyncio
 import datetime as dt
 import json
 import logging
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable
@@ -27,7 +28,7 @@ from typing import Any, Awaitable, Callable
 from .config import AgentConfig, WatcherConfig
 from .detect import (GuardianReview, agy_compaction, agy_context_tokens, agy_step_ts, agy_tool_calls,
                      claude_compaction,
-                     claude_context_tokens, codex_compaction, codex_context, from_agy_step, from_codex_main_line,
+                     claude_auto_denial, claude_context_tokens, claude_tool_calls, codex_compaction, codex_context, from_agy_step, from_codex_main_line,
                      iso_ts, rollout_meta)
 from .discovery import rollout_files
 from .events import E, Event
@@ -242,6 +243,7 @@ class ClaudeTranscriptTailer:
         self.tails: dict[str, _Tail] = {}
         self.counts: dict[str, int] = {}
         self.kinds: dict[str, str] = {}
+        self.claude_calls: dict[str, dict] = {}  # Claude agent -> its recent tool calls by id
         self.calls: dict[str, list] = {}  # agy agent -> the tool calls of its latest model response
 
     def last_calls(self, agent: str) -> list:
@@ -268,6 +270,7 @@ class ClaudeTranscriptTailer:
         self.counts.pop(agent, None)
         self.kinds.pop(agent, None)
         self.calls.pop(agent, None)
+        self.claude_calls.pop(agent, None)
 
     async def scan_once(self) -> None:
         for agent, tail in list(self.tails.items()):
@@ -289,6 +292,17 @@ class ClaudeTranscriptTailer:
                     obj = json.loads(line)
                 except json.JSONDecodeError:
                     continue
+                if not isinstance(obj, dict):
+                    continue
+                if new := claude_tool_calls(obj):
+                    calls = {**self.claude_calls.get(agent, {}), **new}
+                    self.claude_calls[agent] = dict(list(calls.items())[-50:])
+                    await self.emit(Event(E.TOOL_USE, agent, ts=iso_ts(obj.get("timestamp")) or time.time(),
+                                          source="transcript"))
+                if (tid := claude_auto_denial(obj)) is not None:
+                    name, args = self.claude_calls.get(agent, {}).get(tid, ("", {}))
+                    await self.emit(Event(E.AUTO_DENIED, agent, {"tool_name": name, "tool_input": args},
+                                          source="transcript"))
                 if (c := claude_compaction(obj)) is not None:
                     self.counts[agent] = self.counts.get(agent, 0) + 1
                     await self.emit(Event(E.COMPACTION, agent, {**c, "count": self.counts[agent]}, source="transcript"))
