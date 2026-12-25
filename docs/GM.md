@@ -54,8 +54,8 @@ still restart or move it. Watchers say `Now watching <agent>` and `No longer wat
 ## Deciding a blocked action
 
 Each request also gets a one-line **second opinion** in its thread from a small model ("Looks project-related",
-"Outside the project" or "Unclear", and why). For other agents' requests it's advisory and can be wrong: you
-decide.
+"Outside the project" or "Unclear", and why). It reads the whole command, even when the post shows it cut short; one over 50,000
+characters gets "Unclear". For other agents' requests it's advisory and can be wrong: you decide.
 Writes outside the project's folders (the agent's clone and worktrees, project-state, its own home, temporary
 folders) are refused by rule, like credential stores and broad searches; only the owner can override those.
 

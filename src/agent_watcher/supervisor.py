@@ -37,7 +37,8 @@ from .detect import CODEX_RECONNECT_FAILED, CODEX_RECONNECTING, codex_screen_cap
 from .discovery import AgentRecord
 from .events import E, Event, Tier
 from .policy import Policy, Verdict
-from .templates import T, clean, denial_text, describe_action, full_command, in_parts, render, slack_code
+from .templates import T, clean, denial_text, describe_action, full_command, in_parts, render, slack_code, \
+    whole_action
 from .usage import (AGY_POOL_LABELS, LABELS, PACE_WINDOWS, AgentUsage, Pool, Window, fmt_pace, fmt_reset, fmt_window,
                     pace, scrape_interval, settle, summary, update)
 
@@ -987,7 +988,8 @@ class Supervisor:
             head += f" Note: {clean(note, 200)}."
         opinion = None
         if self.cfg.mode("assess") != "off":  # one post: the request with its second opinion, if that's quick
-            opinion = self._spawn(self._assess(p, a, reviewer, reason), f"assess:{p.id}")
+            opinion = self._spawn(self._assess(p, a, reviewer, reason, whole_action(tool_name, tool_input)),
+                                  f"assess:{p.id}")
             done, _ = await asyncio.wait({opinion}, timeout=self.cfg.assess.wait_s)
             if done:
                 text, opinion = opinion.result(), None
@@ -1017,7 +1019,8 @@ class Supervisor:
             await self._close_gm_request(old, f"superseded by {self._qualified(p.id)}, the same action asked again")
         reason = clean(ev.data.get("reason", ""), 300)
         mode = self.cfg.mode("gm_assess")
-        text = await self._assess(p, self.cfg.agents[st.name], reviewer, reason)
+        text = await self._assess(p, self.cfg.agents[st.name], reviewer, reason,
+                                  whole_action(ev.data.get("tool_name", ""), ev.data.get("tool_input") or {}))
         head = f"[{self._qualified(p.id)}] {st.name} (GM) blocked by {reviewer}: {desc}."
         if reason:
             head += f" Reason: {reason.rstrip('.')}."
@@ -1055,10 +1058,11 @@ class Supervisor:
                   and self.now() - q.created >= limit]:
             await self._close_gm_request(p, f"expired: no decision within {round(limit / 60)} min")
 
-    async def _assess(self, p: Pending, a, reviewer: str, reason: str) -> str | None:
-        """A one-line second opinion from a small model: advisory, except on the GM's own requests."""
+    async def _assess(self, p: Pending, a, reviewer: str, reason: str, action: str) -> str | None:
+        """A one-line second opinion from a small model: advisory, except on the GM's own requests. It gets the
+        whole action: p.desc may be cut short."""
         text = await self.assessor(agent=p.agent, clone=str(a.clone), state=str(self.cfg.project_state_dir),
-                                   reviewer=reviewer, reason=reason, action=p.desc)
+                                   reviewer=reviewer, reason=reason, action=action)
         if text:
             self.act.audit(p.agent, "assess", self.cfg.mode("assess"), "ASSESS", text, p.id)
         return text

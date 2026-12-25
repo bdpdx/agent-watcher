@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import re
 import shlex
+import sys
 from enum import Enum
 
 
@@ -144,7 +145,7 @@ def command_of(tool_input: dict) -> str | None:
     return None
 
 
-def describe_action(tool_name: str, tool_input: dict) -> str:
+def describe_action(tool_name: str, tool_input: dict, limit: int = MAX_ACTION_CHARS) -> str:
     """A short, specific description of the action, naming its risky details.
 
     Auto reviewers only honor an authorization that names the action and its
@@ -152,18 +153,25 @@ def describe_action(tool_name: str, tool_input: dict) -> str:
     """
     cmd = command_of(tool_input)
     if cmd:
-        return f"the command `{clean(without_acks(one_line(cmd)))}`"
+        return f"the command `{clean(without_acks(one_line(cmd)), limit)}`"
     for key in ("file_path", "path", "notebook_path"):
         if isinstance(tool_input.get(key), str):
-            return f"the {clean(tool_name, 60)} on `{clean(tool_input[key])}`"
+            return f"the {clean(tool_name, 60)} on `{clean(tool_input[key], limit)}`"
     if tool_name == "write_stdin" and isinstance(tool_input.get("chars"), str):  # Codex: input to a running command
         where = f" (session {tool_input['session_id']})" if tool_input.get("session_id") is not None else ""
-        return f"typing `{clean(tool_input['chars'])}` into its running terminal command{where}"
+        return f"typing `{clean(tool_input['chars'], limit)}` into its running terminal command{where}"
     if isinstance(tool_input.get("url"), str):
-        return f"the {clean(tool_name, 60)} of `{clean(tool_input['url'])}`"
+        return f"the {clean(tool_name, 60)} of `{clean(tool_input['url'], limit)}`"
     args = tool_input.get("arguments", tool_input)
     name = tool_input.get("tool_name") or tool_name
-    return f"the {clean(str(name), 80)} call with `{clean(json.dumps(args, sort_keys=True))}`"
+    return f"the {clean(str(name), 80)} call with `{clean(json.dumps(args, sort_keys=True), limit)}`"
+
+
+def whole_action(tool_name: str, tool_input: dict) -> str:
+    """The action for the second opinion, which can approve it: never cut, and a command exactly as it would run
+    (its line breaks, backticks and `chat ack` steps included)."""
+    cmd = command_of(tool_input)
+    return f"the command:\n{cmd}" if cmd else describe_action(tool_name, tool_input, sys.maxsize)
 
 
 MAX_REASON_CHARS = 300
