@@ -268,7 +268,8 @@ class Supervisor:
         self.paused = raw.get("paused", False)
         self.paused_names = set(raw.get("paused_agents", []))
         self.seq = raw.get("seq", 0)
-        self.startups = raw.get("startups", {})
+        startups = raw.get("startups")
+        self.startups = startups if isinstance(startups, dict) else {}
         gm = raw.get("last_gm")
         self.last_gm = gm if isinstance(gm, dict) else {}
         ann = raw.get("gm_announced")
@@ -502,8 +503,10 @@ class Supervisor:
                            f"{', '.join(sorted(g.project for g in rec.regs))}; not acting on it.")
                 seen.update(mine)
                 continue
+            # An identity that couldn't be read (Slack down, say) must not stop the watching; _check_startup reports it.
             reg = next((g for g in rec.regs if g.project in watched and g.session_id == rec.session_id
-                        and (expected not in watched or (g.project == expected and g.agent == rec.startup_agent))), None)
+                        and (expected not in watched
+                             or (g.project == expected and rec.startup_agent in (None, g.agent)))), None)
             existing = mine[0] if mine else None
             if reg is not None:
                 if existing and existing != reg.agent:

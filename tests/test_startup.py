@@ -109,13 +109,20 @@ async def test_completed_startup_survives_watcher_restart(tmp_path):
     assert not any('Startup incomplete' in t for t in second.chan.texts(P1))
 
 
-async def test_unverified_identity_cannot_attach(tmp_path):
+async def test_unverified_identity_still_attaches_and_is_reported(tmp_path):
     world = World(tmp_path, agents={'claude-a': None})
+    now = 1000
+    world.sup.now = lambda: now
     rec = record(tmp_path, 'codex-b', P1)
     rec.expected_project = P1
     world.records = {'candidate': rec}
     world.scan()
-    assert 'codex-b' not in world.sup.agents
+    assert 'codex-b' in world.sup.agents
+    now += 1
+    world.scan()
+    await settle(2)
+    assert 'codex-b' in world.sup.agents
+    assert any('identity has not been verified' in t for t in world.chan.texts(P1))
 
 
 @pytest.mark.parametrize('kind', ['claude', 'codex', 'agy'])

@@ -22,6 +22,9 @@ class World:
         self.notes = FakeNotifier()
         self.sup = Supervisor(self.cfg, self.term, Actuator(self.cfg, self.term, self.cfg.state_dir / "audit.log"),
                               self.chan, self.notes)
+        async def unknown():
+            return None
+        self.sup.opinion_login.login = unknown  # never the real `claude` and this machine's login
         gms = gms or {P1: "claude-a", P2: "claude-m"}
         self.sup.gm = lambda p: gms.get(p)
         self.records = {}
