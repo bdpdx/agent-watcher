@@ -9,7 +9,6 @@ settings or hooks, and keeps no session.
 from __future__ import annotations
 
 import asyncio
-import datetime as dt
 import json
 import logging
 import os
@@ -18,6 +17,7 @@ import shlex
 import tempfile
 from dataclasses import dataclass
 
+from .logins import Login, claude_login
 from .templates import clean
 
 log = logging.getLogger(__name__)
@@ -86,12 +86,6 @@ class AssessConfig:
         return env, [os.path.expanduser(w) for w in words]
 
 
-@dataclass
-class Login:
-    ok: bool
-    expires_at: float | None = None  # None: not known, or it doesn't expire
-
-
 class Assessor:
     def __init__(self, cfg: AssessConfig):
         self.cfg = cfg
@@ -116,22 +110,9 @@ class Assessor:
         return " ".join([*words, shlex.join(start), "auth login"])
 
     async def login(self) -> Login | None:
-        """The state of the CLI's login, or None if it can't be read. Uses no tokens."""
+        """The state of the CLI's login, or None if it can't be read."""
         env, start = self._start()
-        proc = None
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                *start, "auth", "status", "--json", stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.DEVNULL, env=env, cwd=tempfile.gettempdir())
-            out, _ = await asyncio.wait_for(proc.communicate(), 20)  # exits 1 when logged out, with the same JSON
-            data = json.loads(out)
-            at = data.get("loginExpiresAt")
-            return Login(data["loggedIn"] is True, dt.datetime.fromisoformat(at).timestamp() if at else None)
-        except (OSError, asyncio.TimeoutError, ValueError, KeyError, TypeError, AttributeError) as e:
-            log.warning("can't read the second opinion's login: %s: %s", type(e).__name__, e)
-            if proc is not None and proc.returncode is None:
-                proc.kill()
-            return None
+        return await claude_login(start, env)
 
     async def __call__(self, *, agent: str, clone: str, state: str, reviewer: str, reason: str,
                        action: str) -> str | None:

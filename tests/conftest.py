@@ -135,6 +135,14 @@ def no_quarantine(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def no_real_logins(monkeypatch):
+    """Tests never read this machine's logins; a test can replace sup.agent_login."""
+    async def unknown(kind, home):
+        return None
+    monkeypatch.setattr("agent_watcher.supervisor.agent_login", unknown)
+
+
+@pytest.fixture(autouse=True)
 def no_background_sessions(monkeypatch):
     """Tests never run this machine's real `claude`; a test can replace sup.claude_sessions."""
     async def none(self, home, session_id, timeout=30):
