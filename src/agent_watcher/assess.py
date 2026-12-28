@@ -9,6 +9,7 @@ settings or hooks, and keeps no session.
 from __future__ import annotations
 
 import asyncio
+import datetime as dt
 import json
 import logging
 import os
@@ -85,10 +86,52 @@ class AssessConfig:
         return env, [os.path.expanduser(w) for w in words]
 
 
+@dataclass
+class Login:
+    ok: bool
+    expires_at: float | None = None  # None: not known, or it doesn't expire
+
+
 class Assessor:
     def __init__(self, cfg: AssessConfig):
         self.cfg = cfg
         self._limit = asyncio.Semaphore(2)
+
+    def _start(self) -> tuple[dict[str, str], list[str]]:
+        """The CLI's whole environment, and the start of its command line."""
+        env = dict(os.environ)
+        env.pop("CLAUDE_CONFIG_DIR", None)  # the watcher may run inside another Claude session's environment
+        if self.cfg.config_dir:
+            env["CLAUDE_CONFIG_DIR"] = os.path.expanduser(self.cfg.config_dir)
+        extra, start = self.cfg.command()
+        env.update(extra)
+        return env, start
+
+    def login_command(self) -> str:
+        """What to run in a terminal to log in. Other variables' values may be secrets, and this is posted."""
+        extra, start = self.cfg.command()
+        home = self._start()[0].get("CLAUDE_CONFIG_DIR")
+        words = [f"CLAUDE_CONFIG_DIR={shlex.quote(home)}"] if home else ["env -u CLAUDE_CONFIG_DIR"]
+        words += [f"{name}=…" for name in extra if name != "CLAUDE_CONFIG_DIR"]
+        return " ".join([*words, shlex.join(start), "auth login"])
+
+    async def login(self) -> Login | None:
+        """The state of the CLI's login, or None if it can't be read. Uses no tokens."""
+        env, start = self._start()
+        proc = None
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *start, "auth", "status", "--json", stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL, env=env, cwd=tempfile.gettempdir())
+            out, _ = await asyncio.wait_for(proc.communicate(), 20)  # exits 1 when logged out, with the same JSON
+            data = json.loads(out)
+            at = data.get("loginExpiresAt")
+            return Login(data["loggedIn"] is True, dt.datetime.fromisoformat(at).timestamp() if at else None)
+        except (OSError, asyncio.TimeoutError, ValueError, KeyError, TypeError, AttributeError) as e:
+            log.warning("can't read the second opinion's login: %s: %s", type(e).__name__, e)
+            if proc is not None and proc.returncode is None:
+                proc.kill()
+            return None
 
     async def __call__(self, *, agent: str, clone: str, state: str, reviewer: str, reason: str,
                        action: str) -> str | None:
@@ -96,12 +139,7 @@ class Assessor:
             return f"Unclear: at {len(action):,} characters it is too long for a second opinion."
         prompt = PROMPT.format(agent=agent, clone=clone, state=state, reviewer=reviewer,
                                reason=_data(clean(reason, 600)) or "(none given)", action=_data(action))
-        env = dict(os.environ)
-        env.pop("CLAUDE_CONFIG_DIR", None)  # the watcher may run inside another Claude session's environment
-        if self.cfg.config_dir:
-            env["CLAUDE_CONFIG_DIR"] = os.path.expanduser(self.cfg.config_dir)
-        extra, start = self.cfg.command()
-        env.update(extra)
+        env, start = self._start()
         argv = [*start, "-p", "--model", self.cfg.model, "--tools", "", "--strict-mcp-config",
                 "--setting-sources", "", "--no-session-persistence", "--output-format", "json"]
         async with self._limit:
