@@ -115,7 +115,13 @@ The watcher tracks each agent's plan limits without asking the agent:
   (`session`) and weekly (`week`) windows, and the ones the Claude and GPT models in agy share.
 - **Claude per-model weeks (Fable):** these are only on the `/usage` screen. With `usage_check` live, the
   watcher types `/usage` into an idle Claude, reads it, and closes it with Esc. It does this daily below 50%
-  used, then every 6h, 2h (80%), 1h (90%) and 30m (95%).
+  used, then every 6h, 2h (80%), 1h (90%) and 30m (95%). While that screen is open nothing can be typed to the
+  agent, so one left open (by a failed close, a watcher stopped mid-read, or the owner) is closed after
+  `usage_screen_left_s` (5 min), and at once when the watcher has something to type or is quitting the agent.
+  Any other screen that covers a Claude agent's prompt box for `blocked_screen_notify_s` (10 min), with no turn
+  running and no permission dialog, is saved and reported once: in the project's channel, with the end of the
+  screen, and to the owner. The watcher presses nothing until the GM or owner posts `dismiss <agent>` (one Esc) or
+  `restart <agent>` (Esc, then `/quit`, or Ctrl-C twice if the prompt box doesn't come back).
 
 It posts one usage line per agent when the agent joins (and in its `online` line), and every agent's line again
 about a minute after the GM joins (its `gm <itself>` post, its session joining here, another watcher's
@@ -150,7 +156,7 @@ A burn needs at least half its span of readings (`?` until then), and the flag n
 | Behavior (`[modes]`) | Trigger | Action |
 |---|---|---|
 | `approvals_block` | Claude `PermissionDenied` hook; Codex auto-review denial (guardian rollout) | Policy lists first: own-clone git (except `git push`; git in project-state always goes to the GM) and `auto_approve` → authorize now; `refuse` / `owner_only` → owner decides; everything else → posted for the GM. On approve, it submits right away (mid-turn if needed; a draft in the prompt box is set aside and restored) "You are authorized to perform … If the action still needs to be performed retry it." |
-| `approvals_dialog` | Claude `PermissionRequest` (a real dialog); agy's permission prompt on screen | Same decision; presses Allow or Deny, only when the dialog is visibly on screen |
+| `approvals_dialog` | Claude `PermissionRequest` (a real dialog); agy's permission prompt on screen | Same decision; presses Allow or Deny, only when the dialog is visibly on screen. After a denial (by the GM or owner, by a rule, or by Claude Code itself when an `rm` safety dialog goes unanswered for 2 minutes) it types who denied it, the reason (`deny <reason>`) and to carry on with other work, since Claude Code tells the agent to stop and wait for the user; only into an empty prompt box. An agent that is idle and has called no tool `denial_stall_s` (5 min) later is reported in the thread as stalled, not restarted. A command too long for the request is posted whole in its thread |
 | `capacity` | `StopFailure` (overload, 5xx, disconnect, plan limit); Codex rollout errors; Codex capacity errors on screen | Posts it, waits (30s, backing off, or until the limit resets), switches the Codex model if `[codex_capacity]` is set, types `continue`. A Claude plan limit (session, weekly, per-model) is posted once with its reset time (from the error, else the status line); Claude continues by itself then, so `continue` is typed only if it is still idle `claude_limit_grace_s` later |
 | `restart` | `restart <agent>` or `move <agent> <project>` from the GM/owner | `/stop` (Codex, background terminals) and `/quit` (Claude: "Exit and stop tasks"; a session in the background is then ended with `claude stop`, since `/quit` only detaches its terminal) → pre-launch commands → relaunch with the client's project startup prompt (above); done when the new session registers there. Skipped (and reported) while the agent's binary is quarantined after an update, since macOS would hold the relaunch on a desktop dialog: clear the flag after updates, once the signature checks out (e.g. in the job that runs `brew upgrade`) |
 | `cohort_restart` | every 12h (GM-host watcher only), `restart cohort`, `cohort ready` | GM-host types the cohort sync request into the GM's terminal; on `cohort ready` every watcher restarts its agents; the GM restarts last |

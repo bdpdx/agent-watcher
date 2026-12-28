@@ -76,6 +76,9 @@ pace_summary_at = "09:00"
 model = "claude-haiku-5-5"
 # claude = "claude"            # the CLI
 # config_dir = "~/.claude"     # whose login to use; default: the CLI's default (~/.claude)
+# `claude` may also be a whole startup command, with environment variables first (they win over config_dir). No shell
+# runs it: quotes and ~ work, but $VARIABLES, pipes and aliases don't.
+# claude = "CLAUDE_CONFIG_DIR=~/.claude-p claude"
 
 # Owner notifications that may have no Slack post to go with them: a local agent's news, a restart that stopped.
 # By default: macOS notifications, or notify-send on a Linux desktop; both also go to watcher.log. A machine with no

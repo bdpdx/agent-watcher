@@ -106,6 +106,9 @@ class Timing:
     mcp_reconnect_step_s: float = 1  # it counts as reconnected after 3 reads this far apart show it ready
     mcp_resume_timeout_s: float = 5 * 60  # how long it then has to say NOW RESUMED
     mcp_restart_cooldown_s: float = 6 * 3600  # an MCP failure this soon after a restart is reported, not restarted
+    usage_screen_left_s: float = 5 * 60  # a Claude /usage screen open this long is closed (the owner may be reading it)
+    denial_stall_s: float = 5 * 60  # an agent that has called no tool this long after a denial is reported stalled
+    blocked_screen_notify_s: float = 10 * 60  # Claude's prompt box covered this long by an unknown screen: notify once
     agy_usage_poll_s: float = 10 * 60  # how often `agy usage` is read for an agy agent's plan limits
     daemon_restart_timeout_s: float = 2 * 60  # how long `codex app-server daemon restart` has to finish
     menu_close_timeout_s: float = 60  # how long the effort menu has to close: it waits on the app server, which
