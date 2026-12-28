@@ -18,6 +18,7 @@ import logging
 import os
 import re
 import shutil
+import socket
 import subprocess
 import time
 from collections import deque
@@ -39,8 +40,8 @@ from .events import E, Event, Tier
 from .policy import Policy, Verdict
 from .templates import T, clean, denial_text, describe_action, full_command, in_parts, render, slack_code, \
     whole_action
-from .usage import (AGY_POOL_LABELS, LABELS, PACE_WINDOWS, AgentUsage, Pool, Window, fmt_pace, fmt_reset, fmt_window,
-                    pace, scrape_interval, settle, summary, update)
+from .usage import (AGY_POOL_LABELS, LABELS, PACE_WINDOWS, AgentUsage, Pool, Window, fmt_pace, fmt_reset, fmt_when,
+                    fmt_window, pace, scrape_interval, settle, summary, update)
 
 
 def _model_slug(name: str) -> str:
@@ -50,6 +51,9 @@ def _model_slug(name: str) -> str:
 log = logging.getLogger(__name__)
 
 CTRL_R = "\x12"  # Codex: reconnect, after it gave up reconnecting to its background server
+LOGIN_WARN_H = (24, 12, 6, 3, 2, 1)  # hours before the second opinion's login expires at which the GM is told
+LOGIN_EXPIRED_EVERY_H = 2  # and how often once it has
+LOGIN_CHECK_S = 300
 LOCAL_PROJECT = "local"  # agents of the [local] manage kinds that haven't joined a watched project
 
 
@@ -206,6 +210,9 @@ class Supervisor:
         self.now = now
         self.refresh: Callable[[], Awaitable[None]] | None = None  # discovery scan, run before typing a decision
         self.assessor = Assessor(cfg.assess)  # tests replace it
+        self.opinion_login = Assessor(cfg.assess)  # whose login is watched
+        self.login_next = 0.0  # when to look at that login again
+        self.login_told: dict = {}  # expires_at, step (hours; 0: expired) and when, of the last login warning
         self.quarantined: Callable[[str], Awaitable[str | None]] = quarantined_binary  # tests replace it
         self.codex_daemon = CodexDaemon()  # tests replace it
         self.claude_sessions = ClaudeSessions()  # tests replace it
@@ -276,6 +283,8 @@ class Supervisor:
         self.cycle_compactions = dict(cyc.get("counts", {}))
         back = raw.get("cyber_return")
         self.cyber_return = back if isinstance(back, dict) else {}
+        told = raw.get("login_told")
+        self.login_told = told if isinstance(told, dict) else {}
         usage = raw.get("usage")
         self.saved_usage = usage if isinstance(usage, dict) else {}
         pace_raw = raw.get("pace") if isinstance(raw.get("pace"), dict) else {}
@@ -293,7 +302,7 @@ class Supervisor:
                "seq": self.seq, "last_gm": self.last_gm, "gm_announced": self.gm_announced,
                "gm_file_seen": self.gm_file_seen, "peer_watchers": self.peer_watchers,
                "compaction_cycle": {"start": self.cycle_start, "end": self.cycle_end, "counts": self.cycle_compactions},
-               "cyber_return": self.cyber_return, "usage": self._usage_to_save(),
+               "login_told": self.login_told, "cyber_return": self.cyber_return, "usage": self._usage_to_save(),
                "pace": {"summary_day": self.pace_summary_day,
                         "pools": {k: {"samples": p.samples, "flag": p.flag} for k, p in self.pools.items()}},
                "pending": [{k: getattr(p, k) for k in _PENDING_SAVED} for p in self.pending.values() if not p.resolved]}
@@ -1066,6 +1075,44 @@ class Supervisor:
         if text:
             self.act.audit(p.agent, "assess", self.cfg.mode("assess"), "ASSESS", text, p.id)
         return text
+
+    async def _check_opinion_login(self) -> None:
+        """Tell the GM when the second opinion's Claude login is about to expire (LOGIN_WARN_H), has expired or is
+        logged out (at once, then every LOGIN_EXPIRED_EVERY_H), and when that is over. After a gap, such as the watcher
+        being down, only the latest warning is posted."""
+        login = await self.opinion_login.login()
+        if login is None:
+            return  # logged; not known to be a login problem
+        now, told = self.now(), self.login_told
+        left = login.expires_at - now if login.expires_at else None
+        expired = not login.ok or (left is not None and left <= 0)
+        step = 0 if expired else min((h for h in LOGIN_WARN_H if left is not None and left <= h * 3600), default=None)
+        until = f" until {fmt_when(login.expires_at, now)}" if login.expires_at else ""
+        renewed = bool(told) and not expired and (
+            told["step"] == 0 or left is None or login.expires_at > (told["expires_at"] or 0) + 600)
+        if renewed:
+            text = f"the second opinion's Claude login has been renewed: it is good{until}."
+        elif step is None:
+            return
+        elif told and (step > told["step"] or (step == told["step"] and (
+                step or now - told["when"] < LOGIN_EXPIRED_EVERY_H * 3600 - 30))):
+            return  # said already
+        else:
+            if expired:
+                text = "the second opinion's Claude login has expired or is logged out. Until it is renewed, your own " \
+                       "blocked requests go to the owner and other agents' requests get no second opinion."
+            else:
+                hours = round(left / 3600)
+                span = f"{hours} hour{'s' if hours != 1 else ''}" if left >= 3000 else f"{max(1, round(left / 60))} min"
+                text = f"the second opinion's Claude login expires in about {span} ({fmt_when(login.expires_at, now)})."
+            text += f" Please ask the owner to run this on {socket.gethostname()}, where {self.channel.name} runs: " \
+                    f"`{self.opinion_login.login_command()}`"
+        projects = self.channel.projects()
+        posted = [await self.say(p, f"For {self.gm(p) or 'the GM'}: {text}")
+                  for p in [p for p in projects if self.in_project(p)] or projects]
+        if any(posted):  # else try again at the next check
+            self.login_told = {} if step is None else {"expires_at": login.expires_at, "step": step, "when": now}
+            self._save_state()
 
     def _opinion_line(self, text: str) -> str:
         return f"Second opinion ({self.cfg.assess.model}, advisory): {text.rstrip('.')}."
@@ -1926,6 +1973,9 @@ class Supervisor:
         """Once a minute: per-project schedules, GM changes, detached grace, the compaction cycle."""
         self._check_compaction_cycle()
         await self._expire_gm_requests()
+        if self.now() >= self.login_next and "live" in (self.cfg.mode("assess"), self.cfg.mode("gm_assess")):
+            self.login_next = self.now() + LOGIN_CHECK_S
+            self._spawn(self._check_opinion_login(), "opinion-login")
         self._check_pace()
         self._save_state()  # with the latest usage readings
         for project in self.channel.projects():

@@ -51,6 +51,10 @@ still restart or move it. Watchers say `Now watching <agent>` and `No longer wat
 - **Restart progress**, a hello line when a watcher comes online (`agent-watcher-a online: watching …`),
   and `cohort done: …` reports.
 
+- **Second opinion login**: `For <gm>: the second opinion's Claude login expires in about …`, at 24, 12, 6, 3, 2 and 1
+  hours before, when it expires, and every 2 hours after that until it is renewed. Each watcher reports its own. Only
+  the owner can log in: pass on the command and the host. A line says when it has been renewed.
+
 ## Deciding a blocked action
 
 Each request also gets a one-line **second opinion** in its thread from a small model ("Looks project-related",
