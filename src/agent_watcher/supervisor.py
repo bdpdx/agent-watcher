@@ -38,6 +38,7 @@ from .detect import CODEX_RECONNECT_FAILED, CODEX_RECONNECTING, codex_screen_cap
 from .discovery import AgentRecord
 from .events import E, Event, Tier
 from .policy import Policy, Verdict
+from .startup import BLOCKERS, requested_project
 from .templates import T, clean, denial_text, describe_action, full_command, in_parts, render, slack_code, \
     whole_action
 from .usage import (AGY_POOL_LABELS, LABELS, PACE_WINDOWS, AgentUsage, Pool, Window, fmt_pace, fmt_reset, fmt_when,
@@ -247,6 +248,8 @@ class Supervisor:
         self.cycle_compactions: dict[str, int] = {}
         self.cyber_return: dict[str, str] = {}  # agent -> the model it goes back to after a good turn on [codex_cyber]
         self.compaction_log = cfg.state_dir / "compactions.jsonl"
+        self.startup_hooks: dict[tuple[Path, str], tuple[str | None, str | None]] = {}
+        self.startups: dict[str, dict] = {}  # explicit startup request, scoped to home/session/project
         self.warned: set[str] = set()  # 1:1:1 warnings already sent
         self._cond = asyncio.Condition()
         self._gm_cache: dict[str, tuple[float, str | None]] = {}
@@ -265,6 +268,8 @@ class Supervisor:
         self.paused = raw.get("paused", False)
         self.paused_names = set(raw.get("paused_agents", []))
         self.seq = raw.get("seq", 0)
+        startups = raw.get("startups")
+        self.startups = startups if isinstance(startups, dict) else {}
         gm = raw.get("last_gm")
         self.last_gm = gm if isinstance(gm, dict) else {}
         ann = raw.get("gm_announced")
@@ -299,7 +304,7 @@ class Supervisor:
     def _save_state(self) -> None:
         self.state_path.parent.mkdir(parents=True, exist_ok=True)
         raw = {"next_cohort_at": self.next_cohort_at, "paused": self.paused, "paused_agents": sorted(self.paused_names),
-               "seq": self.seq, "last_gm": self.last_gm, "gm_announced": self.gm_announced,
+               "seq": self.seq, "startups": self.startups, "last_gm": self.last_gm, "gm_announced": self.gm_announced,
                "gm_file_seen": self.gm_file_seen, "peer_watchers": self.peer_watchers,
                "compaction_cycle": {"start": self.cycle_start, "end": self.cycle_end, "counts": self.cycle_compactions},
                "login_told": self.login_told, "cyber_return": self.cyber_return, "usage": self._usage_to_save(),
@@ -489,13 +494,19 @@ class Supervisor:
                 seen.update(mine)  # leave existing state alone
                 continue
             rec = recs[0]
+            self._check_startup(rec, watched, mine)
+            hook_project, _ = self.startup_hooks.get((rec.home, rec.session_id), (None, None))
+            expected = rec.expected_project or hook_project
             if len({g.project for g in rec.regs}) > 1:
                 self._warn(f"multi:{rec.session_id}", rec.regs[0].project,
                            f"1:1:1 violation: {rec.regs[0].agent}'s session is registered in "
                            f"{', '.join(sorted(g.project for g in rec.regs))}; not acting on it.")
                 seen.update(mine)
                 continue
-            reg = next((g for g in rec.regs if g.project in watched), None)
+            # An identity that couldn't be read (Slack down, say) must not stop the watching; _check_startup reports it.
+            reg = next((g for g in rec.regs if g.project in watched and g.session_id == rec.session_id
+                        and (expected not in watched
+                             or (g.project == expected and rec.startup_agent in (None, g.agent)))), None)
             existing = mine[0] if mine else None
             if reg is not None:
                 if existing and existing != reg.agent:
@@ -534,7 +545,7 @@ class Supervisor:
                 continue  # not in a watched project: not ours to watch
             st = self.agents[existing]
             seen.add(existing)
-            if st.busy():  # mid-restart: a new session is starting; wait for it to register
+            if st.busy() or st.phase is not Phase.WORKING:  # mid-restart: a new session is starting; wait for it to register
                 if rec.session_id != st.session_id:
                     st.status, st.detached_since = Status.DETACHED, self.now()  # not joined until it registers
                 st.session_id, st.term_id = rec.session_id, rec.term_id
@@ -548,11 +559,80 @@ class Supervisor:
                 ch.dropped.append(existing)
 
         for name in [n for n in self.agents if n not in seen]:
-            if self.agents[name].busy():
+            if self.agents[name].busy() or self.agents[name].phase is not Phase.WORKING:
                 continue  # exiting for a restart
             self.drop(name, "the agent exited")
             ch.dropped.append(name)
         return ch
+
+    def note_startup_hook(self, home: Path, session: str, prompt: object, events: list[Event]) -> None:
+        key = (home, session)
+        project, blocker = self.startup_hooks.get(key, (None, None))
+        if requested := requested_project(prompt):
+            project, blocker = requested, None
+        for event in events:
+            if project and event.kind in BLOCKERS:
+                blocker = event.kind.value
+        if project or blocker:
+            self.startup_hooks[key] = project, blocker
+
+    def _check_startup(self, rec: AgentRecord, watched: set[str], mine: list[str]) -> None:
+        hook_project, hook_blocker = self.startup_hooks.get((rec.home, rec.session_id), (None, None))
+        project = rec.expected_project or hook_project
+        if rec.session_id and project and project != hook_project:
+            self.startup_hooks[(rec.home, rec.session_id)] = project, None
+            hook_blocker = None
+        if not project or project not in watched:
+            return
+        process_key = json.dumps([str(rec.home), f"process:{rec.term_id}:{rec.pid}", project])
+        key = json.dumps([str(rec.home), rec.session_id, project]) if rec.session_id else process_key
+        if rec.session_id and process_key in self.startups:
+            self.startups.setdefault(key, self.startups.pop(process_key))
+        if key not in self.startups:
+            historical = (rec.startup_requested_at is not None and not rec.regs and
+                          self.now() - rec.startup_requested_at > self.cfg.timing.online_timeout_s)
+            self.startups[key] = {"since": self.now(), "status": "historical" if historical else "pending",
+                                  "requested_at": rec.startup_requested_at}
+            self._save_state()
+        state = self.startups[key]
+        if (state["status"] == "historical" and rec.startup_requested_at is not None
+                and rec.startup_requested_at > (state.get("requested_at") or 0)):
+            state.update(since=self.now(), status="pending", requested_at=rec.startup_requested_at)
+            self._save_state()
+        current = [r for r in rec.regs if r.session_id == rec.session_id]
+        identity = rec.startup_agent
+        if identity and len(current) == 1 and current[0].project == project and current[0].agent == identity:
+            if state["status"] != "joined":
+                state["status"] = "joined"
+                self._save_state()
+            return
+        if state["status"] != "pending":
+            return  # successful sessions may deliberately disconnect; failed ones alert once
+        if any(self.agents[name].busy() or self.agents[name].phase is not Phase.WORKING for name in mine):
+            # The restart/move flow owns its timeout and notification.
+            state["status"] = "managed_launch"
+            self._save_state()
+            return
+        if self.paused or identity in self.paused_names or any(self.agents[name].paused for name in mine):
+            return
+        if self.now() - state["since"] < self.cfg.timing.online_timeout_s:
+            return
+        if not identity:
+            reason = "Slack bot identity has not been verified"
+        elif not rec.session_id:
+            reason = "no current session identified yet"
+        elif current and any(r.agent != identity for r in current):
+            reason = "the current session registered under a different Slack bot identity"
+        elif current:
+            reason = "the current session registered in a different project or in multiple projects"
+        elif blocker := hook_blocker or rec.startup_blocker:
+            reason = f"observed startup signal: {blocker}"
+        else:
+            reason = "no current-session cohort registration observed; cause unknown"
+        state["status"] = "reported"
+        self._save_state()
+        self._warn(f"startup:{key}", project,
+                   f"Startup incomplete for {identity or local_name(rec.home)} ({rec.kind}) in {project}: {reason}.")
 
     def _warn(self, key: str, project: str | None, text: str) -> None:
         if key in self.warned:

@@ -99,6 +99,10 @@ class Daemon:
         records = await asyncio.to_thread(self.discovery.scan)
         self._state_mtimes = {}
         for r in records:
+            hook_project, _ = self.sup.startup_hooks.get((r.home, r.session_id), (None, None))
+            if self.slack and (r.expected_project or hook_project) in self.sup.channel.projects():
+                identity_key = r.session_id or f"process:{r.pid}"
+                r.startup_agent = await asyncio.to_thread(self.discovery.startup_identity, r.home, identity_key, self.slack.team_id)
             f = r.home / "slack-agent-chat" / "state.json"
             try:
                 self._state_mtimes[f] = f.stat().st_mtime
@@ -265,11 +269,14 @@ class Daemon:
         if msg.get("kind") in ("claude", "agy") and sid and self.discovery.hook_sessions.get(home) != sid:
             self.discovery.hook_sessions[home] = sid
             self._rescan.set()  # new session for this home
+        event = payload.get("hook_event_name") or payload.get("hookEventName") or msg.get("event", "")
+        if sid and msg.get("kind") in ("claude", "codex", "agy"):
+            prompt = payload.get("prompt") if event == "UserPromptSubmit" else None
+            self.sup.note_startup_hook(home, sid, prompt, from_hook(event, payload, None, msg["kind"]))
         name = next((n for n, st in self.sup.agents.items() if st.home == home), None)
         if name is None:
             self._rescan.set()  # an agent we don't know yet; it may have just joined a project
             return
-        event = payload.get("hook_event_name") or payload.get("hookEventName") or msg.get("event", "")
         for ev in from_hook(event, payload, name, self.cfg.agents[name].kind):
             await self.emit(ev)
 

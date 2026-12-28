@@ -85,6 +85,7 @@ class SlackChannel:
         self.name = "agent-watcher"
         self.user_id = ""
         self.bot_id = ""
+        self.team_id = ""
         self.channels: dict[str, str] = {}  # project -> channel id
         self._names: dict[str, tuple[str, bool]] = {}  # user id -> (name, is_bot)
         self._ids_by_name: dict[str, str] = {}
@@ -228,6 +229,7 @@ class SlackChannel:
     async def run(self) -> None:
         auth = await self.app.client.auth_test()
         self.user_id, self.bot_id = auth["user_id"], auth.get("bot_id", "")
+        self.team_id = auth.get("team_id", "")
         self.name = auth.get("user") or self.name  # this bot's handle, e.g. agent-watcher-a
         await self.refresh_channels()
         if not self.channels:
