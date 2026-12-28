@@ -13,6 +13,7 @@ import json
 import logging
 import os
 import re
+import shlex
 import tempfile
 from dataclasses import dataclass
 
@@ -49,6 +50,8 @@ MAX_ACTION_CHARS = 50_000  # a longer action gets no opinion: never one on a par
 _TAG = re.compile(r"<(?=\s*/?\s*action\b)", re.I)
 _CTRL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
 
+_ASSIGN = re.compile(r"([A-Za-z_]\w*)=(.*)", re.S)
+
 
 def _data(s: str) -> str:
     """Text for inside <action>: it can't close the block, and control characters show as `?`."""
@@ -58,10 +61,28 @@ def _data(s: str) -> str:
 @dataclass
 class AssessConfig:
     model: str = "claude-haiku-5-5"
-    claude: str = "claude"  # the CLI to run
+    claude: str = "claude"  # the command that starts the CLI, e.g. "CLAUDE_CONFIG_DIR=~/.claude-p claude"
     config_dir: str | None = None  # CLAUDE_CONFIG_DIR for the call; None: the default ~/.claude login
     timeout_s: float = 60
     wait_s: float = 20  # how long a request's post waits for the opinion; later ones go in its thread
+
+    def __post_init__(self):
+        self.command()  # a bad command stops the watcher at startup, not at the first request
+
+    def command(self) -> tuple[dict[str, str], list[str]]:
+        """`claude` as (environment, argv). No shell runs it: only leading NAME=value words, quotes and a leading ~
+        in a word mean what they do in one."""
+        try:
+            words = shlex.split(self.claude)
+        except ValueError as e:
+            raise ValueError(f"[assess] claude: {e}: {self.claude!r}") from None
+        env = {}
+        while words and (m := _ASSIGN.fullmatch(words[0])):
+            env[m[1]] = os.path.expanduser(m[2])
+            words.pop(0)
+        if not words:
+            raise ValueError(f"[assess] claude names no program to run: {self.claude!r}")
+        return env, [os.path.expanduser(w) for w in words]
 
 
 class Assessor:
@@ -79,7 +100,9 @@ class Assessor:
         env.pop("CLAUDE_CONFIG_DIR", None)  # the watcher may run inside another Claude session's environment
         if self.cfg.config_dir:
             env["CLAUDE_CONFIG_DIR"] = os.path.expanduser(self.cfg.config_dir)
-        argv = [self.cfg.claude, "-p", "--model", self.cfg.model, "--tools", "", "--strict-mcp-config",
+        extra, start = self.cfg.command()
+        env.update(extra)
+        argv = [*start, "-p", "--model", self.cfg.model, "--tools", "", "--strict-mcp-config",
                 "--setting-sources", "", "--no-session-persistence", "--output-format", "json"]
         async with self._limit:
             try:
