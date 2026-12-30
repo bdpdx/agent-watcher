@@ -51,9 +51,10 @@ still restart or move it. Watchers say `Now watching <agent>` and `No longer wat
 - **Restart progress**, a hello line when a watcher comes online (`agent-watcher-a online: watching …`),
   and `cohort done: …` reports.
 
-- **Second opinion login**: `For <gm>: the second opinion's Claude login expires in about …`, at 24, 12, 6, 3, 2 and 1
-  hours before, when it expires, and every 2 hours after that until it is renewed. Each watcher reports its own. Only
-  the owner can log in: pass on the command and the host. A line says when it has been renewed.
+- **Logins**: `For <gm>: <agent>'s Claude login expires in about …`, at 24, 12, 6, 3, 2 and 1 hours before, when it
+  expires, and every 2 hours after that until it is renewed; the same for the second opinion's login. Codex and agy
+  don't say when theirs expire, so those are reported once they are logged out. Each watcher reports its own agents.
+  Only the owner can log in: pass on the command and the host. Yours is put to the owner directly.
 
 ## Deciding a blocked action
 

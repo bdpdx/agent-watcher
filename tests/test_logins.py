@@ -1,11 +1,13 @@
-"""The GM is told before the second opinion's Claude login expires, and until it is renewed."""
+"""The GM is told before a login expires, and until it is renewed: the second opinion's and each agent's."""
 
 import json
 import stat
+from pathlib import Path
 
 import pytest
 
-from agent_watcher.assess import AssessConfig, Assessor, Login
+from agent_watcher.assess import AssessConfig, Assessor
+from agent_watcher.logins import Login, agent_login, login_command
 
 from .conftest import P1, P2
 from .test_supervisor import settle, world  # noqa: F401 (world is a fixture)
@@ -30,7 +32,7 @@ class Clock:
 
     async def check(self, project=None):
         n = len(self.w.chan.posts)
-        await self.w.sup._check_opinion_login()
+        await self.w.sup._check_logins()
         return [t for _, t, _ in self.w.chan.posts[n:]]
 
     async def run(self, hours, step_s=300):
@@ -123,7 +125,7 @@ async def test_a_restarted_watcher_does_not_repeat_a_warning(world):  # noqa: F8
     c = Clock(w, 3)
     assert len(await c.check()) == 1
     again = Supervisor(w.cfg, w.term, w.sup.act, w.chan, w.notes)
-    assert again.login_told == w.sup.login_told and again.login_told["step"] == 3
+    assert again.login_told == w.sup.login_told and again.login_told["second opinion"]["step"] == 3
 
 
 async def test_the_tick_checks_only_with_second_opinions_on_and_in_projects_with_agents(world):  # noqa: F811
@@ -134,6 +136,7 @@ async def test_the_tick_checks_only_with_second_opinions_on_and_in_projects_with
     await settle(3)
     assert not any("login" in t for t in w.chan.texts())
     w.cfg.modes["assess"] = "live"
+    c.t += 300
     await w.sup.tick()
     c.t += 60
     await w.sup.tick()
@@ -166,3 +169,87 @@ def test_login_command_shows_no_secrets():
     assert cmd() == "env -u CLAUDE_CONFIG_DIR claude auth login"
     assert cmd(config_dir="/p") == cmd(claude="CLAUDE_CONFIG_DIR=/p claude") == "CLAUDE_CONFIG_DIR=/p claude auth login"
     assert cmd(claude="TOKEN=hunter2 claude") == "env -u CLAUDE_CONFIG_DIR TOKEN=… claude auth login"
+
+
+def logins(w, **by_agent):
+    async def read(kind, home):
+        return by_agent.get(next(n for n, st in w.sup.agents.items() if st.home == home).replace("-", "_"))
+    w.sup.agent_login = read
+
+
+async def test_each_agents_login_is_followed_on_its_own(world):  # noqa: F811
+    w = await world(agents={"claude-a": P1, "claude-e": P1, "codex-a": P1, "codex-g": P1})
+    now = w.sup.now()
+    logins(w, claude_a=Login(True, now + 90 * H), claude_e=Login(True, now + 5.2 * H), codex_a=Login(False),
+           codex_g=Login(True))
+    await w.sup._check_logins()
+    await w.sup._check_logins()
+    e, c = w.chan.texts()
+    assert e.startswith("For claude-a: claude-e's Claude login expires in about 5 hours")
+    assert "ask the owner" in e and "claude auth login`" in e
+    assert c.startswith("For claude-a: codex-a's Codex login has expired or is logged out.")
+    assert "codex login --device-auth`" in c and not w.notes.notes
+    logins(w, claude_e=Login(True, now + 90 * H), codex_a=Login(True))
+    await w.sup._check_logins()
+    assert w.chan.texts()[2].startswith("For claude-a: claude-e's Claude login has been renewed: it is good until ")
+    assert w.chan.texts()[3] == "For claude-a: codex-a's Codex login has been renewed: it is good."
+    assert w.sup.login_told == {}
+
+
+async def test_the_gms_own_login_goes_to_the_owner(world):  # noqa: F811
+    w = await world()
+    logins(w, claude_a=Login(False))
+    await w.sup._check_logins()
+    await settle(3)
+    [text] = w.chan.texts()
+    assert text.startswith("<@UOWNER>, about the GM: claude-a's Claude login") and "Please run this" in text
+    assert len(w.notes.notes) == 1
+
+
+async def test_paused_and_detached_agents_are_left_alone(world):  # noqa: F811
+    from agent_watcher.supervisor import Status
+    w = await world()
+    logins(w, codex_a=Login(False), codex_g=Login(False))
+    w.sup.agents["codex-a"].paused = True
+    w.sup.agents["codex-g"].status = Status.DETACHED
+    await w.sup._check_logins()
+    assert w.chan.texts() == []
+
+
+async def test_saved_state_from_the_first_version_is_ignored(world):  # noqa: F811
+    from agent_watcher.supervisor import Supervisor
+    w = await world()
+    w.sup._save_state()
+    raw = json.loads(w.sup.state_path.read_text())
+    raw["login_told"] = {"expires_at": 1.0, "step": 3, "when": 2.0}
+    w.sup.state_path.write_text(json.dumps(raw))
+    assert Supervisor(w.cfg, w.term, w.sup.act, w.chan, w.notes).login_told == {}
+
+
+@pytest.mark.parametrize("kind,var,args,out,want", [
+    ("claude", "CLAUDE_CONFIG_DIR", "auth status --json", '{"loggedIn": false}', Login(False)),
+    ("codex", "CODEX_HOME", "login status", "WARNING: something\nNot logged in", Login(False)),
+    ("codex", "CODEX_HOME", "login status", "Logged in using ChatGPT", Login(True)),
+    ("codex", "CODEX_HOME", "login status", "Error loading configuration", None),
+    ("agy", None, "login --status", "Error: not signed in; run 'agy login' to sign in", Login(False)),
+    ("agy", None, "login --status", "Signed in as x@example.com (Google OAuth).", Login(True)),
+    ("agy", None, "login --status", "Error: keyring is locked", None),
+])
+async def test_agent_login_read_from_each_cli(tmp_path, monkeypatch, kind, var, args, out, want):
+    fake = tmp_path / kind
+    env_ok = f"os.environ[{var!r}] == '/the/home'" if var else "True"
+    fake.write_text(f"""#!/usr/bin/env python3
+import os, sys
+assert " ".join(sys.argv[1:]) == {args!r} and {env_ok}
+sys.stderr.write({out!r})
+sys.exit(1)
+""")
+    fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
+    monkeypatch.setenv("PATH", f"{tmp_path}:/usr/bin:/bin")
+    assert await agent_login(kind, Path("/the/home")) == want
+
+
+def test_login_commands():
+    assert login_command("claude", Path("/h/a b")) == "CLAUDE_CONFIG_DIR='/h/a b' claude auth login"
+    assert login_command("codex", Path("/h")) == "CODEX_HOME=/h codex login --device-auth"
+    assert login_command("agy", Path("/h")) == "agy login --no-browser"
